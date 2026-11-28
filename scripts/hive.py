@@ -196,6 +196,13 @@ def _git(args: list[str], cwd: str | Path | None = None,
 
     If timeout is given (seconds) and the command exceeds it,
     returns a synthetic CompletedProcess with returncode=-1.
+
+    A cwd that no longer exists also returns returncode=-1, with stderr
+    'gone'. A repo can vanish between discovery and this call, for example
+    when a cleanup tool removes a .local clone while a pull is running.
+    That fails this one command like any other git failure, and the
+    per-repo caller reports the repo as gone (see _sync_repo). It never
+    takes the whole run down.
     """
     try:
         return subprocess.run(
@@ -206,6 +213,12 @@ def _git(args: list[str], cwd: str | Path | None = None,
         return subprocess.CompletedProcess(
             ['git'] + args, returncode=-1, stdout='', stderr='timeout',
         )
+    except (FileNotFoundError, NotADirectoryError):
+        if cwd is not None and not Path(cwd).is_dir():
+            return subprocess.CompletedProcess(
+                ['git'] + args, returncode=-1, stdout='', stderr='gone',
+            )
+        raise  # git itself is missing: that is not a vanished repo
 
 
 def _git_out(args: list[str], cwd: str | Path | None = None,
@@ -234,6 +247,7 @@ class SyncAction(Enum):
     SKIP_NOT_DEFAULT = 'skip_not_default'
     SKIP_NO_REMOTE = 'skip_no_remote'
     SKIP_NO_BRANCH_ON_REMOTE = 'skip_no_branch_on_remote'
+    SKIP_GONE = 'skip_gone'
     ERROR = 'error'
 
 
@@ -283,6 +297,10 @@ class RepoStatus:
     @property
     def pull_failed(self) -> bool:
         return self.action == SyncAction.ERROR
+
+    @property
+    def gone(self) -> bool:
+        return self.action == SyncAction.SKIP_GONE
 
 
 @dataclass
@@ -960,14 +978,36 @@ def execute_sync(status: RepoStatus, remote_cache: RemoteCache | None = None,
     return status
 
 
+def _sync_repo(repo_path: Path, remote_cache: RemoteCache | None = None,
+               push: bool = False) -> RepoStatus:
+    """Analyze and sync one discovered repo.
+
+    A repo whose directory is gone, before analysis or by the end of its
+    sync, is returned as SKIP_GONE, so the pull reports it once as "gone
+    since discovery" and carries on with the rest. _git keeps every git call
+    in between from raising.
+    """
+    if repo_path.is_dir():
+        result = execute_sync(
+            analyze_repo(repo_path, _ORIGIN_REMOTE, remote_cache=remote_cache),
+            remote_cache=remote_cache,
+            push=push,
+        )
+        if repo_path.is_dir():
+            return result
+    return RepoStatus(path=repo_path, branch='(gone)',
+                      remote_profile=_ORIGIN_REMOTE,
+                      action=SyncAction.SKIP_GONE)
+
+
 def _pull_repo(repo_path: Path, push: bool, indent: str = '  ',
                pull_cache: RemoteCache | None = None) -> bool:
     """Pull a single repo with verbose output. Returns True on success."""
-    result = execute_sync(
-        analyze_repo(repo_path, _ORIGIN_REMOTE, remote_cache=pull_cache),
-        remote_cache=pull_cache,
-        push=push,
-    )
+    result = _sync_repo(repo_path, remote_cache=pull_cache, push=push)
+
+    if result.gone:
+        print(f'{indent}{CROSS()} skipped — gone since discovery')
+        return False
 
     if result.held:
         print(f'{indent}{CROSS()} skipped — held: {result.hold_reason}')
@@ -1015,6 +1055,9 @@ def _format_pull_segment(result: RepoStatus) -> str:
     Examples: "✓ main — up to date", "✗ skipped 3!", "✓ main — pulled + pushed",
     "✗ feature — diverged, skipped"
     """
+    if result.gone:
+        return f'{CROSS()} skipped — gone since discovery'
+
     if result.held:
         return f'{CROSS()} {result.branch} — held: {result.hold_reason}'
 
@@ -1051,6 +1094,7 @@ def _is_notable(result: RepoStatus, default_branch: str) -> bool:
     """Return True when a pull result should be shown in quiet mode."""
     return (
         result.branch != default_branch
+        or result.gone
         or result.skipped
         or result.diverged
         or result.in_progress
@@ -1079,19 +1123,11 @@ def _pull_single_hive(hive: Path, compact: bool, push: bool,
         rows: list[tuple[str, RepoStatus, list[tuple[str, RepoStatus]]]] = []
         for repo_path, nested in repos:
             spinner.start(f'Pulling {repo_path.name}...')
-            result = execute_sync(
-                analyze_repo(repo_path, _ORIGIN_REMOTE, remote_cache=pull_cache),
-                remote_cache=pull_cache,
-                push=push,
-            )
+            result = _sync_repo(repo_path, remote_cache=pull_cache, push=push)
             nested_rows = []
             for n in nested:
                 spinner.update(f'Pulling {n.name}...')
-                n_result = execute_sync(
-                    analyze_repo(n, _ORIGIN_REMOTE, remote_cache=pull_cache),
-                    remote_cache=pull_cache,
-                    push=push,
-                )
+                n_result = _sync_repo(n, remote_cache=pull_cache, push=push)
                 rel = str(n.relative_to(repo_path))
                 nested_rows.append((rel, n_result))
             rows.append((repo_path.name, result, nested_rows))
