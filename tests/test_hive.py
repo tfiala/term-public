@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 from unittest.mock import patch, call, ANY
 
@@ -2955,9 +2956,12 @@ class TestPullGuardRendering:
         assert hive._is_notable(status, 'main') is False
 
     def _pull_repo_output(self, status, capsys):
-        with patch.object(hive, 'analyze_repo', return_value=status):
-            with patch.object(hive, 'execute_sync', return_value=status):
-                ok = hive._pull_repo(Path('/repo'), push=False)
+        # A repo whose directory is missing is reported as gone, so the
+        # path has to exist for the status under test to be the one shown.
+        with tempfile.TemporaryDirectory() as repo:
+            with patch.object(hive, 'analyze_repo', return_value=status):
+                with patch.object(hive, 'execute_sync', return_value=status):
+                    ok = hive._pull_repo(Path(repo), push=False)
         return ok, capsys.readouterr().out
 
     def test_verbose_diverged(self, capsys):
@@ -2980,3 +2984,80 @@ class TestPullGuardRendering:
         ok, out = self._pull_repo_output(status, capsys)
         assert ok is False
         assert 'held: mid-rewrite' in out
+
+
+# --- A repo removed after discovery (a swept or released .local clone) -------
+
+
+def _git_init(path: Path) -> None:
+    path.mkdir(parents=True)
+    subprocess.run(['git', 'init', '-q', '-b', 'main', str(path)], check=True)
+
+
+@pytest.fixture
+def real_hive(tmp_path):
+    """A hive of two real repos, the first with a .local clone inside it."""
+    root = tmp_path / 'hive'
+    _git_init(root / 'repo-1')
+    _git_init(root / 'repo-1' / '.local' / 'clone')
+    _git_init(root / 'repo-2')
+    return root
+
+
+class TestRepoGoneSinceDiscovery:
+    def test_git_on_a_vanished_cwd_fails_the_command_instead_of_raising(self, tmp_path):
+        gone = tmp_path / 'gone'
+        r = hive._git(['rev-parse', '--abbrev-ref', 'HEAD'], cwd=gone)
+        assert (r.returncode, r.stderr) == (-1, 'gone')
+        assert hive._git_out(['rev-parse', 'HEAD'], cwd=gone) is None
+
+    def test_a_missing_git_binary_still_raises(self, tmp_path):
+        with patch.object(hive.subprocess, 'run', side_effect=FileNotFoundError('git')):
+            with pytest.raises(FileNotFoundError):
+                hive._git(['status'], cwd=tmp_path)
+
+    def _discover_then_remove(self, victim: Path):
+        real = hive._discover_repos
+
+        def discover(h):
+            repos = real(h)
+            subprocess.run(['rm', '-rf', str(victim)], check=True)
+            return repos
+        return discover
+
+    @pytest.mark.parametrize('quiet', [True, False])
+    def test_a_clone_removed_between_discovery_and_analysis_is_skipped_once(
+            self, real_hive, capsys, quiet):
+        victim = real_hive / 'repo-1' / '.local' / 'clone'
+        with patch.object(hive, '_discover_repos', self._discover_then_remove(victim)):
+            summary = hive._pull_single_hive(
+                real_hive, compact=True, push=False, quiet=quiet)
+        out = capsys.readouterr().out
+        assert out.count('gone since discovery') == 1
+        assert 'clone' in out
+        if quiet:
+            assert summary['repo_count'] == 3
+            assert summary['all_clean'] is False
+
+    def test_the_verbose_pull_reports_it_and_carries_on(self, real_hive, capsys):
+        victim = real_hive / 'repo-2'
+        with patch.object(hive, '_discover_repos', self._discover_then_remove(victim)):
+            hive._pull_single_hive(real_hive, compact=False, push=False)
+        out = capsys.readouterr().out
+        assert out.count('skipped — gone since discovery') == 1
+        assert 'repo-1' in out
+
+    def test_a_repo_removed_during_its_analysis_is_reported_gone(self, real_hive):
+        victim = real_hive / 'repo-2'
+        real = hive.analyze_repo
+
+        def analyze(path, *args, **kwargs):
+            if path == victim:
+                subprocess.run(['rm', '-rf', str(victim)], check=True)
+            return real(path, *args, **kwargs)
+
+        with patch.object(hive, 'analyze_repo', analyze):
+            result = hive._sync_repo(victim)
+        assert result.gone
+        assert hive._format_pull_segment(result).endswith('skipped — gone since discovery')
+        assert hive._is_notable(result, 'main')
