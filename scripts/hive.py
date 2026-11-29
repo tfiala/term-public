@@ -67,6 +67,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -458,15 +459,34 @@ def _storable_path(path: Path) -> str:
 
 def _save_apiary(hives: list[Path]) -> None:
     """Write the apiary's hives to disk, keeping the rest of the config."""
-    _update_apiary_data('hives', [_storable_path(h) for h in hives])
+    _update_apiary_data('hives', lambda: [_storable_path(h) for h in hives])
 
 
-def _update_apiary_data(key: str, value: object) -> None:
-    """Set one top-level key of the apiary config."""
-    data = _read_apiary_data() or {}
-    data[key] = value
+@contextlib.contextmanager
+def _apiary_lock():
+    """Hold the apiary config's lock, so no concurrent update is lost."""
     _APIARY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    _APIARY_CONFIG.write_text(json.dumps(data, indent=2) + '\n')
+    with open(_APIARY_CONFIG.with_name('.apiary.lock'), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _update_apiary_data(key: str, change) -> None:
+    """Replace one top-level key of the apiary config with ``change()``,
+    called under the lock. Readers see the old file or the new one.
+    """
+    try:
+        with _apiary_lock():
+            data = _read_apiary_data() or {}
+            data[key] = change()
+            target = _APIARY_CONFIG.resolve()   # keep a symlinked config
+            temporary = target.with_name(f'.{target.name}.{os.getpid()}')
+            temporary.write_text(json.dumps(data, indent=2) + '\n')
+            os.replace(temporary, target)
+    except OSError as exc:
+        print(f'{CROSS()} Cannot write {_APIARY_CONFIG}: {exc.strerror}',
+              file=sys.stderr)
+        sys.exit(1)
 
 
 def _display_path(path: Path) -> str:
@@ -2079,6 +2099,7 @@ class _AgentCli:
     login: tuple[str, ...]
     logout: tuple[str, ...]
     status: tuple[str, ...]
+    stop_daemon: tuple[str, ...]   # () if it keeps none; exits 0 if not running
     default_home: str         # the user's own configuration, linked from
     shared_files: tuple[str, ...]
     shared_dirs: tuple[str, ...]   # linked entry by entry, never whole
@@ -2086,7 +2107,8 @@ class _AgentCli:
     drop_env: tuple[str, ...]      # would override the home's own login
 
 
-# The drop lists are infra/dev-cc's (src/dcc/names.clj, ADR-0001 D8).
+# The drop lists are infra/dev-cc's (src/dcc/names.clj, ADR-0001 D8), then what
+# claude 2.1.332 and codex 0.172.0 were seen to honor over the home's login.
 _AGENT_CLIS = {
     'claude': _AgentCli(
         name='claude',
@@ -2094,6 +2116,7 @@ _AGENT_CLIS = {
         login=('auth', 'login'),
         logout=('auth', 'logout'),
         status=('auth', 'status'),
+        stop_daemon=(),
         default_home='~/.claude',
         shared_files=('CLAUDE.md', 'settings.json', 'keybindings.json'),
         shared_dirs=('skills', 'agents', 'commands'),
@@ -2122,6 +2145,9 @@ _AGENT_CLIS = {
             'ANTHROPIC_GOOGLE_CLOUD_LOCATION',
             'ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID', 'CLOUD_ML_REGION',
             'CLAUDE_CODE_SIMPLE',
+            'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'ANTHROPIC_CONFIG_DIR',
+            'ANTHROPIC_FEDERATION_RULE_ID', 'ANTHROPIC_ORGANIZATION_ID',
+            'ANTHROPIC_SERVICE_ACCOUNT_ID', 'ANTHROPIC_UNIX_SOCKET',
         ),
     ),
     'codex': _AgentCli(
@@ -2130,6 +2156,7 @@ _AGENT_CLIS = {
         login=('login',),
         logout=('logout',),
         status=('login', 'status'),
+        stop_daemon=('app-server', 'daemon', 'stop'),
         default_home='~/.codex',
         # config.toml stays per account: it carries MCP servers, the service
         # tier and per-project trust.
@@ -2139,7 +2166,7 @@ _AGENT_CLIS = {
         drop_env=(
             'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN',
             'OPENAI_FEDERATION_RULE_ID', 'OPENAI_IDENTITY_TOKEN_FILE',
-            'OPENAI_BASE_URL',
+            'OPENAI_BASE_URL', 'OPENAI_ORGANIZATION', 'OPENAI_PROJECT',
         ),
     ),
 }
@@ -2175,14 +2202,15 @@ def _load_accounts() -> dict[Path, dict[str, dict[str, str]]]:
 
 def _set_account(hive: Path, cli: str, entry: dict[str, str] | None) -> None:
     """Record one hive's account entry, or drop it when ``entry`` is None."""
-    accounts = _load_accounts()
-    entries = accounts.setdefault(hive.resolve(), {})
-    if entry is None:
-        entries.pop(cli, None)
-    else:
-        entries[cli] = entry
-    _update_apiary_data('accounts', {
-        _storable_path(h): e for h, e in accounts.items() if e})
+    def change():
+        accounts = _load_accounts()
+        entries = accounts.setdefault(hive.resolve(), {})
+        if entry is None:
+            entries.pop(cli, None)
+        else:
+            entries[cli] = entry
+        return {_storable_path(h): e for h, e in accounts.items() if e}
+    _update_apiary_data('accounts', change)
 
 
 def _account_chain(hive: Path, cli: str) -> tuple[list[Path], Path | None]:
@@ -2225,7 +2253,8 @@ def _new_account_home(hive: Path, cli: str) -> str:
 def _account_hive(spec: str | None) -> Path:
     """The apiary hive an account command acts on, or exit with the reason.
 
-    ``spec`` is a path, or the last part(s) of one (``infra``, ``acme/infra``).
+    ``spec`` is a path (starting with ``/``, ``~`` or ``.``), or the last
+    part(s) of one (``infra``, ``acme/infra``).
     A name two hives share is refused: the wrong one is the wrong account.
     """
     if spec is None:
@@ -2235,11 +2264,14 @@ def _account_hive(spec: str | None) -> Path:
                            'See `hive apiary list`, or add this one with '
                            '`hive apiary add <path>`')
         return hive
-    hives = _load_apiary() or []
-    path, parts = Path(spec).expanduser(), Path(spec).parts
-    matches = ([h for h in hives if h.resolve() == path.resolve()]
-               or [h for h in hives if parts
-                   and h.resolve().parts[-len(parts):] == parts])
+    hives = list({h.resolve(): h for h in _load_apiary() or []}.values())
+    if spec.startswith(('/', '~', '.')):
+        path = Path(spec).expanduser().resolve()
+        matches = [h for h in hives if h.resolve() == path]
+    else:
+        parts = Path(spec).parts
+        matches = [h for h in hives
+                   if parts and h.resolve().parts[-len(parts):] == parts]
     if not matches:
         _account_error(f'Not in the apiary: {spec}')
     if len(matches) > 1:
@@ -2258,6 +2290,53 @@ def _account_env(cli: _AgentCli, home: Path) -> dict[str, str]:
 def _require_agent_cli(cli: _AgentCli) -> None:
     if shutil.which(cli.name) is None:
         _account_error(f'{cli.name} is not installed')
+
+
+# Settings that make or select a credential, dev-cc's list.
+_CLAUDE_CREDENTIAL_SETTINGS = ('apiKeyHelper', 'awsAuthRefresh',
+                               'awsCredentialExport', 'gcpAuthRefresh')
+
+
+def _overriding_settings(cli: _AgentCli, home: Path) -> list[str]:
+    """Names in the home's claude settings that would override its login."""
+    path = home / 'settings.json'
+    if cli.name != 'claude' or not path.exists():
+        return []
+    try:
+        settings = json.loads(path.read_text())
+        env = settings.get('env') or {}
+        return ([k for k in _CLAUDE_CREDENTIAL_SETTINGS if k in settings]
+                + [f'env.{k}' for k in cli.drop_env if k in env])
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        _account_error(f'Cannot read {_display_path(path)}: '
+                       f'{type(exc).__name__}')
+
+
+def _refuse_overriding_settings(cli: _AgentCli, home: Path) -> None:
+    names = _overriding_settings(cli, home)
+    if names:
+        _account_error(
+            f'{_display_path((home / "settings.json").resolve())} would '
+            f"override this account's login:", *names)
+
+
+def _stop_agent_daemon(cli: _AgentCli, home: Path) -> None:
+    """Stop the home's background daemon, which keeps the login it loaded."""
+    if not cli.stop_daemon:
+        return
+    try:
+        r = subprocess.run([cli.name, *cli.stop_daemon], capture_output=True,
+                           stdin=subprocess.DEVNULL,
+                           env=_account_env(cli, home),
+                           timeout=_ACCOUNT_STATUS_TIMEOUT)
+        stopped = r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        stopped = False
+    if not stopped:
+        print(f'{CROSS()} Could not stop the {cli.name} daemon of this '
+              f'account. Sessions may stay on the old login until you run:\n'
+              f'  {cli.home_env}={shlex.quote(str(home))} {cli.name} '
+              f'{" ".join(cli.stop_daemon)}', file=sys.stderr)
 
 
 def _account_status(cli: _AgentCli, home: Path) -> tuple[bool | None, str]:
@@ -2280,6 +2359,11 @@ def _account_status(cli: _AgentCli, home: Path) -> tuple[bool | None, str]:
         if logged_in is not True:
             return (False, 'not logged in') if logged_in is False else (
                 None, 'status unreadable')
+        # Only the home's own login counts: a subscription, or a Console key.
+        if (data.get('authMethod') != 'claude.ai'
+                and data.get('apiKeySource') != '/login managed key'):
+            return False, ('not on its own login but on '
+                           f'{data.get("authMethod")}')
         who = [data.get('email'), data.get('orgName')]
         return True, ', '.join(w for w in who if w) or str(
             data.get('authMethod', 'logged in'))
@@ -2307,14 +2391,15 @@ def _link_shared_config(cli: _AgentCli, home: Path) -> None:
     pairs = [(source / f, home / f) for f in cli.shared_files]
     for name in cli.shared_dirs:
         linked = home / name
-        if linked.is_dir() and not linked.is_symlink():
-            for entry in linked.iterdir():
-                if (entry.is_symlink() and not entry.exists()
-                        and (source / name) in Path(
-                            os.readlink(entry)).parents):
-                    entry.unlink(missing_ok=True)
-        if (source / name).is_dir():
+        if not os.path.lexists(linked) and (source / name).is_dir():
             linked.mkdir(exist_ok=True)
+        if linked.is_symlink() or not linked.is_dir():
+            continue   # the account's own, or nothing to link
+        for entry in linked.iterdir():
+            if (entry.is_symlink() and not entry.exists()
+                    and (source / name) in Path(os.readlink(entry)).parents):
+                entry.unlink(missing_ok=True)
+        if (source / name).is_dir():
             pairs += [(e, linked / e.name) for e in (source / name).iterdir()
                       if e.name not in cli.unshared
                       and not e.name.startswith('.')]
@@ -2326,11 +2411,17 @@ def _link_shared_config(cli: _AgentCli, home: Path) -> None:
                 pass  # another launch linked it first
 
 
+def _hive_option(hive: Path) -> str:
+    """``--hive`` naming ``hive``, quoted for pasting into a shell."""
+    shown = _display_path(hive)
+    return '--hive ' + (f'~/{shlex.quote(shown[2:])}'
+                        if shown.startswith('~/') else shlex.quote(shown))
+
+
 def _login_hint(cli: str, hive: Path) -> tuple[str, ...]:
-    where = _display_path(hive)
-    return (f'Log in:                   hive apiary login {cli} --hive {where}',
-            f"Or use another hive's:    hive apiary use {cli} <other> "
-            f'--hive {where}')
+    where = _hive_option(hive)
+    return (f'Log in:                   hive apiary login {cli} {where}',
+            f"Or use another hive's:    hive apiary use {cli} <other> {where}")
 
 
 def _apiary_login(args: argparse.Namespace) -> None:
@@ -2338,18 +2429,29 @@ def _apiary_login(args: argparse.Namespace) -> None:
     cli = _AGENT_CLIS[args.cli]
     hive = _account_hive(args.hive)
     _require_agent_cli(cli)
-    stored = _new_account_home(hive, cli.name)
-    home = Path(stored).expanduser()
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    home.chmod(0o700)
-    _link_shared_config(cli, home)
-
     before = _load_accounts().get(hive.resolve(), {}).get(cli.name, {})
+    stored = before.get('home') or _new_account_home(hive, cli.name)
+    home = Path(stored).expanduser()
+    _APIARY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    private = [home]   # and each directory above it that holds only accounts
+    if _APIARY_CONFIG.parent in home.parents:
+        private += [d for d in home.parents
+                    if _APIARY_CONFIG.parent in d.parents]
+    for directory in reversed(private):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.chmod(0o700)
+    _link_shared_config(cli, home)
+    _refuse_overriding_settings(cli, home)
+
     print(f'Logging {_display_path(hive)} in to {cli.name}', flush=True)
-    r = subprocess.run([cli.name, *cli.login, *args.login_args],
-                       env=_account_env(cli, home))
+    try:
+        r = subprocess.run([cli.name, *cli.login, *args.login_args],
+                           env=_account_env(cli, home))
+    except KeyboardInterrupt:
+        _account_error(f'{cli.name} login interrupted')
     if r.returncode != 0:
         _account_error(f'{cli.name} login failed (exit {r.returncode})')
+    _stop_agent_daemon(cli, home)
     logged_in, detail = _account_status(cli, home)
     if not logged_in:
         _account_error(f'{cli.name} login not confirmed: {detail}',
@@ -2368,8 +2470,7 @@ def _apiary_use(args: argparse.Namespace) -> None:
     if 'home' in _load_accounts().get(hive.resolve(), {}).get(cli, {}):
         _account_error(
             f'{_display_path(hive)} has a {cli} login of its own',
-            f'Drop it first: hive apiary logout {cli} --hive '
-            f'{_display_path(hive)}')
+            f'Drop it first: hive apiary logout {cli} {_hive_option(hive)}')
     chain, home = _account_chain(other, cli)
     if hive.resolve() in chain:
         _account_error(f'{_display_path(other)} already uses the {cli} account '
@@ -2378,8 +2479,8 @@ def _apiary_use(args: argparse.Namespace) -> None:
                        'A hive cannot use its own account this way')
     if home is None:
         _account_error(f'{_display_path(other)} has no {cli} account',
-                       f'Log it in first: hive apiary login {cli} --hive '
-                       f'{_display_path(other)}')
+                       f'Log it in first: hive apiary login {cli} '
+                       f'{_hive_option(other)}')
     _set_account(hive, cli, {'use': _storable_path(other)})
     print(f'{CHECK()} {_display_path(hive)} uses the {cli} account of '
           f'{_display_path(other)}')
@@ -2405,6 +2506,7 @@ def _apiary_logout(args: argparse.Namespace) -> None:
                            env=_account_env(cli, home))
         if r.returncode != 0:
             _account_error(f'{cli.name} logout failed (exit {r.returncode})')
+        _stop_agent_daemon(cli, home)
     _set_account(hive, cli.name, None)
     print(f'{CHECK()} {_display_path(hive)} logged out of {cli.name}')
     print(f'  Its session history stays in {entry["home"]}')
@@ -2428,8 +2530,8 @@ def _release_hive_accounts(hive: Path) -> None:
         if 'home' in entries[cli]:
             _account_error(
                 f'{_display_path(hive)} has a {cli} login',
-                f'Drop it first: hive apiary logout {cli} --hive '
-                f'{_display_path(hive)}')
+                f'Drop it first: hive apiary logout {cli} '
+                f'{_hive_option(hive)}')
     for cli in entries:
         _set_account(hive, cli, None)
 
@@ -2455,10 +2557,12 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
             if entry is None:
                 print(f'      {C.dim(f"{name:7} none")}')
             elif 'use' in entry:
-                _, home = _account_chain(hive, name)
-                missing = '' if home else f' {CROSS()} which has none'
-                print(f'    {marks[home is not None]} {name:7} uses '
-                      f'{entry["use"]}{missing}')
+                chain, home = _account_chain(hive, name)
+                logged_in, detail = (
+                    checks[chain[-1], name].result() if home
+                    else (False, 'which has no account'))
+                print(f'    {marks[logged_in]} {name:7} uses {entry["use"]}: '
+                      f'{detail}')
             else:
                 logged_in, detail = checks[hive.resolve(), name].result()
                 print(f'    {marks[logged_in]} {name:7} {detail}')
@@ -2478,11 +2582,15 @@ def _launch_agent(cli_name: str, agent_args: list[str]) -> None:
             f'{_display_path(owner)}, which has none',
             *_login_hint(cli_name, hive))
     _require_agent_cli(cli)
-    if not home.is_dir() or _account_status(cli, home)[0] is False:
+    logged_in, detail = False, 'not logged in'
+    if home.is_dir():
+        _link_shared_config(cli, home)
+        _refuse_overriding_settings(cli, home)
+        logged_in, detail = _account_status(cli, home)
+    if logged_in is False:
         _account_error(
-            f'The {cli_name} account of {_display_path(owner)} is not '
-            f'logged in', *_login_hint(cli_name, owner)[:1])
-    _link_shared_config(cli, home)
+            f'The {cli_name} account of {_display_path(owner)} is {detail}',
+            *_login_hint(cli_name, owner)[:1])
     dropped = [name for name in cli.drop_env if name in os.environ]
     if dropped:
         print(C.dim(f'hive: not passed to {cli_name}: {", ".join(dropped)}'),
@@ -5571,9 +5679,6 @@ def main():
     argv, login_args = _split_login_args(sys.argv[1:])
     args = parser.parse_args(argv)
     args.login_args = login_args
-    if args.command in _AGENT_CLIS:
-        parser.error(f'{args.command} takes no hive options: '
-                     f'hive {args.command} [args...]')
 
     if args.color:
         C.force_enable()
@@ -5594,6 +5699,9 @@ def main():
         cmd_apiary(args)
     elif args.command == 'tmux':
         cmd_tmux(args)
+    elif args.command in tuple(_AGENT_CLIS):   # a dict would hash a list
+        parser.error(f'{args.command} takes no hive options: '
+                     f'hive {args.command} [args...]')
     else:
         # Unreachable via argparse (the subparsers are required), so this
         # firing means a subparser dest collided with 'command' and

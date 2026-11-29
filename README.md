@@ -588,12 +588,12 @@ current directory. They use the account of the apiary hive that contains it,
 so a `.local/` clone counts as part of its hive. Without an account they stop and
 print the two commands that set one.
 
-Arguments after `--` go to the CLI's own login command, which is how to set an
-API key or access token instead of a browser login:
+Arguments after `--` go to the CLI's own login command, so codex can be given an
+API key or access token, and claude can bill to the Console:
 
 ```bash
 printenv OPENAI_API_KEY | hive apiary login codex -- --with-api-key
-hive apiary login claude -- --console
+hive apiary login claude -- --console   # still a browser login
 ```
 
 An account is a login home of its own under `~/.config/hive/accounts/`, selected
@@ -605,7 +605,10 @@ hive uses. Your own login (`~/.claude`, `~/.codex`) is not touched, and plain
 
 Variables that would override the home's login (`ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, provider switches and base URLs) are not passed to the
-session, and hive names the ones it dropped.
+session, and hive names the ones it dropped. Claude settings that would do the
+same (`apiKeyHelper`, or those variables under `env`) stop the login or launch.
+Logging in or out of codex also stops that account's background daemon, which
+would otherwise keep the old login.
 
 A CLI reads its user configuration from the same home, so each login and launch
 links yours in: `CLAUDE.md`, `settings.json`, `keybindings.json`, skills, agents

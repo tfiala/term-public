@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -36,19 +38,26 @@ if args == status:
         print(os.environ['FAKE_STATUS'])
         sys.exit(int(os.environ.get('FAKE_STATUS_EXIT', '0')))
     if name == 'claude':
-        print(json.dumps({{'loggedIn': mark.exists(),
+        print(json.dumps({{'loggedIn': mark.exists(), 'authMethod': 'claude.ai',
                           'email': 'owner@example.com', 'orgName': 'Acme'}}))
     elif mark.exists():
         print('Logged in using ChatGPT', file=sys.stderr)
     else:
         print('Not logged in', file=sys.stderr)
     sys.exit(0 if mark.exists() else 1)
+if args == ['app-server', 'daemon', 'stop']:
+    with open(home / 'daemon-stops', 'a') as stops:
+        stops.write('logged in\n' if mark.exists() else 'logged out\n')
+    sys.exit(int(os.environ.get('FAKE_DAEMON_EXIT', '0')))
 if args == logout:
     mark.unlink()
     sys.exit(0)
 if args[:len(login)] == login:
     (home / 'login-args').write_text(json.dumps(args[len(login):]))
     (home / 'login-env').write_text(json.dumps(sorted(os.environ)))
+    if os.environ.get('FAKE_LOGIN') == 'hang':
+        import time
+        time.sleep(30)
     if os.environ.get('FAKE_LOGIN') == 'fail':
         sys.exit(3)
     if os.environ.get('FAKE_LOGIN') != 'abandon':
@@ -133,10 +142,97 @@ class TestLogin:
         assert home.is_relative_to(world.config.parent / 'accounts')
         assert 'the-token' not in world.config.read_text() + out
 
-    def test_home_is_private(self, world):
-        world.ok('apiary', 'login', 'claude')
+    def test_home_and_the_directories_above_it_are_private(self, world):
+        old = os.umask(0o002)
+        try:
+            world.ok('apiary', 'login', 'claude')
+        finally:
+            os.umask(old)
         home = world.account_home('acme/infra', 'claude')
-        assert stat.S_IMODE(home.stat().st_mode) == 0o700
+        assert [stat.S_IMODE(d.stat().st_mode) for d in (
+            home, home.parent, home.parent.parent)] == [0o700] * 3
+        assert home.parent.parent == world.config.parent / 'accounts'
+
+    def test_relogin_uses_the_recorded_home(self, world):
+        own = world.home / 'elsewhere'
+        world.write({**world.data(), 'accounts': {
+            '~/src/acme/infra': {'claude': {'home': '~/elsewhere'}}}})
+        world.ok('apiary', 'login', 'claude')
+        assert (own / 'logged-in').exists()
+        assert world.account_home('acme/infra', 'claude') == own
+
+    @pytest.mark.parametrize('status', [
+        {'loggedIn': True, 'authMethod': 'api_key_helper'},
+        {'loggedIn': True, 'authMethod': 'api_key',
+         'apiKeySource': 'ANTHROPIC_API_KEY'},
+        {'loggedIn': True, 'authMethod': 'oauth_token'},
+        {'loggedIn': True, 'authMethod': 'third_party'},
+        {'loggedIn': True},
+    ])
+    def test_only_the_homes_own_login_counts(self, world, status):
+        err = world.refused('apiary', 'login', 'claude',
+                            FAKE_STATUS=json.dumps(status))
+        assert 'not on its own login' in err
+        assert world.accounts() == {}
+
+    def test_console_login_counts(self, world):
+        world.ok('apiary', 'login', 'claude', FAKE_STATUS=json.dumps({
+            'loggedIn': True, 'authMethod': 'api_key',
+            'apiKeySource': '/login managed key'}))
+        assert world.accounts()
+
+    def test_interrupt_is_not_a_traceback(self, world):
+        process = subprocess.Popen(
+            [sys.executable, str(HIVE), 'apiary', 'login', 'claude'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True,
+            cwd=world.hives['solo'],
+            env={'HOME': str(world.home), 'FAKE_LOGIN': 'hang',
+                 'PATH': f'{world.bin}:/usr/bin:/bin'})
+        deadline = time.time() + 20
+        while (not list(world.config.parent.glob('accounts/*/*/login-args'))
+               and time.time() < deadline):
+            time.sleep(0.05)
+        os.killpg(process.pid, signal.SIGINT)
+        _, err = process.communicate(timeout=20)
+        assert process.returncode == 1
+        assert 'claude login interrupted' in err
+        assert world.accounts() == {}
+
+    def test_parallel_logins_are_all_recorded(self, world):
+        hives = {f'p{i}': world.home / 'src' / f'p{i}' for i in range(8)}
+        for path in hives.values():
+            path.mkdir()
+        world.write({'hives': [str(p) for p in hives.values()]})
+        running = [subprocess.Popen(
+            [sys.executable, str(HIVE), 'apiary', 'login', 'codex'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, cwd=path,
+            env={'HOME': str(world.home), 'PATH': f'{world.bin}:/usr/bin:/bin'}
+        ) for path in hives.values()]
+        assert [p.wait(timeout=60) for p in running] == [0] * len(hives)
+        assert set(world.accounts()) == {f'~/src/{name}' for name in hives}
+
+    def test_unwritable_config_is_not_a_traceback(self, world):
+        world.config.unlink()
+        real = world.config.parent / 'missing' / 'apiary.json'
+        real.parent.mkdir()
+        real.write_text(json.dumps({'hives': ['~/src/acme/infra']}))
+        world.config.symlink_to(real)
+        real.parent.chmod(0o500)
+        try:
+            err = world.refused('apiary', 'login', 'codex')
+        finally:
+            real.parent.chmod(0o700)
+        assert 'Cannot write' in err and 'Traceback' not in err
+
+    def test_symlinked_config_stays_one(self, world):
+        real = world.home / 'dotfiles.json'
+        world.config.rename(real)
+        world.config.symlink_to(real)
+        world.ok('apiary', 'login', 'claude')
+        assert world.config.is_symlink()
+        assert 'accounts' in json.loads(real.read_text())
 
     def test_clis_are_independent(self, world):
         world.ok('apiary', 'login', 'claude')
@@ -263,6 +359,18 @@ class TestUse:
         assert '~/src/acme/infra' in err and '~/src/globex/infra' in err
         assert world.accounts() == {}
 
+    def test_shared_name_is_not_taken_from_the_directory(self, world):
+        world.refused('apiary', 'login', 'claude', '--hive', 'infra',
+                      cwd=world.home / 'src' / 'globex')
+        world.ok('apiary', 'login', 'claude', '--hive', './infra',
+                 cwd=world.home / 'src' / 'globex')
+        assert list(world.accounts()) == ['~/src/globex/infra']
+
+    def test_hive_listed_twice_is_one_hive(self, world):
+        (world.home / 'alias').symlink_to(world.hives['solo'])
+        world.write({'hives': ['~/src/solo', '~/alias']})
+        world.ok('apiary', 'login', 'claude', '--hive', '~/src/solo')
+
     def test_unknown_hive(self, world):
         assert 'Not in the apiary: nope' in world.refused(
             'apiary', 'use', 'claude', 'nope')
@@ -348,6 +456,18 @@ class TestLaunch:
         world.ok('apiary', 'login', 'claude')
         assert world.session('claude', FAKE_STATUS='garbage')['args'] == []
 
+    def test_hint_can_be_pasted(self, world):
+        (world.home / 'src' / 'my hive').mkdir()
+        world.write({'hives': ['~/src/my hive']})
+        err = world.refused('claude', cwd=world.home / 'src' / 'my hive')
+        assert "hive apiary login claude --hive ~/'src/my hive'" in err
+
+    def test_another_credential_is_refused(self, world):
+        world.ok('apiary', 'login', 'claude')
+        err = world.refused('claude', FAKE_STATUS=json.dumps(
+            {'loggedIn': True, 'authMethod': 'oauth_token'}))
+        assert 'not on its own login but on oauth_token' in err
+
     def test_outside_the_apiary(self, world):
         assert 'Not inside an apiary hive' in world.refused(
             'claude', cwd=world.home)
@@ -387,6 +507,55 @@ class TestSharedConfig:
         assert links == {name: str(source / name) for name in (
             'CLAUDE.md', 'settings.json', 'skills/mine')}
 
+    @pytest.mark.parametrize('settings, named', [
+        ({'apiKeyHelper': 'x'}, 'apiKeyHelper'),
+        ({'awsAuthRefresh': 'x'}, 'awsAuthRefresh'),
+        ({'awsCredentialExport': 'x'}, 'awsCredentialExport'),
+        ({'gcpAuthRefresh': 'x'}, 'gcpAuthRefresh'),
+        ({'env': {'ANTHROPIC_API_KEY': 'secret-value'}},
+         'env.ANTHROPIC_API_KEY'),
+        ({'env': {'ANTHROPIC_BASE_URL': 'secret-value'}},
+         'env.ANTHROPIC_BASE_URL'),
+    ])
+    def test_overriding_settings_are_refused(
+            self, world, claude_home, settings, named):
+        (world.home / '.claude' / 'settings.json').write_text(
+            json.dumps(settings))
+        for command in (['claude'], ['apiary', 'login', 'claude']):
+            err = world.refused(*command)
+            assert named in err and 'secret-value' not in err
+
+    @pytest.mark.parametrize('text', ['{', '[]', '{"env": 1}'])
+    def test_unusable_settings_are_refused(self, world, claude_home, text):
+        (world.home / '.claude' / 'settings.json').write_text(text)
+        assert 'Cannot read' in world.refused('claude')
+
+    def test_other_settings_are_fine(self, world, claude_home):
+        (world.home / '.claude' / 'settings.json').write_text(
+            '{"env": {"EDITOR": "vi"}, "theme": "dark"}')
+        world.session('claude')
+
+    def test_nothing_is_linked_through_an_accounts_own_link(
+            self, world, claude_home):
+        mine = world.home / 'mine'
+        mine.mkdir()
+        (claude_home / 'skills' / 'mine').unlink()
+        (claude_home / 'skills').rmdir()
+        (claude_home / 'skills').symlink_to(mine)
+        world.session('claude')
+        assert list(mine.iterdir()) == []
+
+    @pytest.mark.parametrize('kind', ['file', 'dangling'])
+    def test_odd_skills_entry_does_not_stop_a_launch(
+            self, world, claude_home, kind):
+        (claude_home / 'skills' / 'mine').unlink()
+        (claude_home / 'skills').rmdir()
+        if kind == 'file':
+            (claude_home / 'skills').write_text('x')
+        else:
+            (claude_home / 'skills').symlink_to('/no/such/dir')
+        world.session('claude')
+
     def test_codex_config_stays_per_account(self, world):
         source = world.home / '.codex'
         (source / 'skills' / '.system').mkdir(parents=True)
@@ -423,6 +592,17 @@ class TestLogout:
         world.ok('apiary', 'logout', 'claude')
         assert not (home / 'logged-in').exists()
         assert set(world.accounts()['~/src/acme/infra']) == {'codex'}
+
+    def test_codex_daemon_is_stopped_after_login_and_logout(self, world):
+        world.ok('apiary', 'login', 'codex')
+        stops = world.account_home('acme/infra', 'codex') / 'daemon-stops'
+        world.ok('apiary', 'logout', 'codex')
+        assert stops.read_text() == 'logged in\nlogged out\n'
+
+    def test_daemon_that_will_not_stop_is_named(self, world):
+        r = world.run('apiary', 'login', 'codex', FAKE_DAEMON_EXIT='1')
+        assert r.returncode == 0
+        assert 'codex app-server daemon stop' in r.stderr
 
     def test_dropping_a_borrowed_account_keeps_the_owner(self, world):
         world.ok('apiary', 'login', 'claude', '--hive', 'solo')
@@ -495,7 +675,7 @@ class TestAccounts:
         world.ok('apiary', 'use', 'claude', 'solo')
         lines = world.ok('apiary', 'accounts').splitlines()
         assert [' '.join(line.split()) for line in lines] == [
-            '~/src/acme/infra', '✓ claude uses ~/src/solo', 'codex none',
+            '~/src/acme/infra', '✓ claude uses ~/src/solo: owner@example.com, Acme', 'codex none',
             '~/src/globex/infra', 'claude none', 'codex none',
             '~/src/solo', '✓ claude owner@example.com, Acme', 'codex none']
 
@@ -503,6 +683,13 @@ class TestAccounts:
         world.ok('apiary', 'login', 'codex')
         (world.account_home('acme/infra', 'codex') / 'logged-in').unlink()
         assert '✗ codex   not logged in' in world.ok('apiary', 'accounts')
+
+    def test_borrower_of_a_dead_login(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        world.ok('apiary', 'use', 'codex', 'solo')
+        (world.account_home('solo', 'codex') / 'logged-in').unlink()
+        out = world.ok('apiary', 'accounts')
+        assert '✗ codex   uses ~/src/solo: not logged in' in out
 
     def test_unknown_is_not_a_verdict(self, world):
         world.ok('apiary', 'login', 'claude')
