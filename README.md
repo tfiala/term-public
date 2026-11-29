@@ -605,8 +605,9 @@ hive uses. Your own login (`~/.claude`, `~/.codex`) is not touched, and plain
 
 Variables that would override the home's login (`ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, provider switches and base URLs) are not passed to the
-session, and hive names the ones it dropped. Claude settings that would do the
-same (`apiKeyHelper`, or those variables under `env`) stop the login or launch.
+session, and hive names the ones it dropped. Claude user settings that would do
+the same (`apiKeyHelper`, or those variables under `env`) stop the login or
+launch; a project's own settings still apply, as in plain claude.
 Logging in or out of codex also stops that account's background daemon, which
 would otherwise keep the old login.
 

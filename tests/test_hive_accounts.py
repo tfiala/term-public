@@ -153,6 +153,34 @@ class TestLogin:
             home, home.parent, home.parent.parent)] == [0o700] * 3
         assert home.parent.parent == world.config.parent / 'accounts'
 
+    def test_private_directories_behind_a_symlinked_config_dir(self, world):
+        real = world.home / 'dotfiles'
+        world.config.parent.rename(real)
+        world.config.parent.symlink_to(real)
+        old = os.umask(0o002)
+        try:
+            world.ok('apiary', 'login', 'claude')
+        finally:
+            os.umask(old)
+        home = world.account_home('acme/infra', 'claude')
+        assert [stat.S_IMODE(d.stat().st_mode) for d in (
+            home, home.parent, home.parent.parent)] == [0o700] * 3
+
+    def test_unwritable_config_dir_is_not_a_traceback(self, world):
+        world.config.parent.chmod(0o500)
+        try:
+            err = world.refused('apiary', 'login', 'claude')
+        finally:
+            world.config.parent.chmod(0o700)
+        assert 'Cannot set up' in err and 'Traceback' not in err
+
+    def test_config_keeps_its_mode_and_leaves_nothing_behind(self, world):
+        world.config.chmod(0o600)
+        world.ok('apiary', 'login', 'claude')
+        assert stat.S_IMODE(world.config.stat().st_mode) == 0o600
+        assert sorted(p.name for p in world.config.parent.iterdir()) == [
+            '.apiary.lock', 'accounts', 'apiary.json']
+
     def test_relogin_uses_the_recorded_home(self, world):
         own = world.home / 'elsewhere'
         world.write({**world.data(), 'accounts': {
@@ -167,6 +195,8 @@ class TestLogin:
          'apiKeySource': 'ANTHROPIC_API_KEY'},
         {'loggedIn': True, 'authMethod': 'oauth_token'},
         {'loggedIn': True, 'authMethod': 'third_party'},
+        {'loggedIn': True, 'authMethod': 'oauth_token',
+         'apiKeySource': '/login managed key'},
         {'loggedIn': True},
     ])
     def test_only_the_homes_own_login_counts(self, world, status):
@@ -372,8 +402,9 @@ class TestUse:
         world.ok('apiary', 'login', 'claude', '--hive', '~/src/solo')
 
     def test_unknown_hive(self, world):
-        assert 'Not in the apiary: nope' in world.refused(
-            'apiary', 'use', 'claude', 'nope')
+        for spec in ('nope', '~no-such-user-here/x'):
+            assert f'Not in the apiary: {spec}' in world.refused(
+                'apiary', 'use', 'claude', spec)
 
     def test_hand_edited_loop_is_no_account(self, world):
         world.write({**world.data(), 'accounts': {
@@ -695,6 +726,19 @@ class TestAccounts:
         world.ok('apiary', 'login', 'claude')
         out = world.ok('apiary', 'accounts', FAKE_STATUS='garbage')
         assert '? claude  status unreadable' in out
+
+    @pytest.mark.parametrize('settings', [
+        {'env': {'ANTHROPIC_BASE_URL': 'secret-value'}}, []])
+    def test_overriding_settings_show(self, world, settings):
+        (world.home / '.claude').mkdir()
+        world.ok('apiary', 'login', 'claude')
+        (world.home / '.claude' / 'settings.json').write_text('{}')
+        world.session('claude')
+        (world.home / '.claude' / 'settings.json').write_text(
+            json.dumps(settings))
+        out = world.ok('apiary', 'accounts')
+        assert '✗ claude' in out and 'secret-value' not in out
+        assert 'env.ANTHROPIC_BASE_URL' in out or 'Cannot read' in out
 
     @pytest.mark.parametrize('status, shown', [
         ('Logged in using ChatGPT', 'logged in using chatgpt'),

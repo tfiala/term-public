@@ -464,7 +464,7 @@ def _save_apiary(hives: list[Path]) -> None:
 
 @contextlib.contextmanager
 def _apiary_lock():
-    """Hold the apiary config's lock, so no concurrent update is lost."""
+    """Hold the apiary config's lock while one key is read and replaced."""
     _APIARY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
     with open(_APIARY_CONFIG.with_name('.apiary.lock'), 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -481,8 +481,13 @@ def _update_apiary_data(key: str, change) -> None:
             data[key] = change()
             target = _APIARY_CONFIG.resolve()   # keep a symlinked config
             temporary = target.with_name(f'.{target.name}.{os.getpid()}')
-            temporary.write_text(json.dumps(data, indent=2) + '\n')
-            os.replace(temporary, target)
+            try:
+                temporary.write_text(json.dumps(data, indent=2) + '\n')
+                if target.exists():
+                    temporary.chmod(target.stat().st_mode & 0o777)
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)   # gone if it was renamed
     except OSError as exc:
         print(f'{CROSS()} Cannot write {_APIARY_CONFIG}: {exc.strerror}',
               file=sys.stderr)
@@ -2266,7 +2271,7 @@ def _account_hive(spec: str | None) -> Path:
         return hive
     hives = list({h.resolve(): h for h in _load_apiary() or []}.values())
     if spec.startswith(('/', '~', '.')):
-        path = Path(spec).expanduser().resolve()
+        path = Path(os.path.expanduser(spec)).resolve()
         matches = [h for h in hives if h.resolve() == path]
     else:
         parts = Path(spec).parts
@@ -2297,27 +2302,26 @@ _CLAUDE_CREDENTIAL_SETTINGS = ('apiKeyHelper', 'awsAuthRefresh',
                                'awsCredentialExport', 'gcpAuthRefresh')
 
 
-def _overriding_settings(cli: _AgentCli, home: Path) -> list[str]:
-    """Names in the home's claude settings that would override its login."""
+def _settings_problem(cli: _AgentCli, home: Path) -> str | None:
+    """Why the home's claude settings would override its login, or None."""
     path = home / 'settings.json'
     if cli.name != 'claude' or not path.exists():
-        return []
+        return None
     try:
         settings = json.loads(path.read_text())
         env = settings.get('env') or {}
-        return ([k for k in _CLAUDE_CREDENTIAL_SETTINGS if k in settings]
-                + [f'env.{k}' for k in cli.drop_env if k in env])
+        names = ([k for k in _CLAUDE_CREDENTIAL_SETTINGS if k in settings]
+                 + [f'env.{k}' for k in cli.drop_env if k in env])
     except (OSError, ValueError, AttributeError, TypeError) as exc:
-        _account_error(f'Cannot read {_display_path(path)}: '
-                       f'{type(exc).__name__}')
+        return f'Cannot read {_display_path(path)}: {type(exc).__name__}'
+    return (f"{_display_path(path.resolve())} overrides this account's login: "
+            f'{", ".join(names)}' if names else None)
 
 
 def _refuse_overriding_settings(cli: _AgentCli, home: Path) -> None:
-    names = _overriding_settings(cli, home)
-    if names:
-        _account_error(
-            f'{_display_path((home / "settings.json").resolve())} would '
-            f"override this account's login:", *names)
+    problem = _settings_problem(cli, home)
+    if problem:
+        _account_error(problem)
 
 
 def _stop_agent_daemon(cli: _AgentCli, home: Path) -> None:
@@ -2360,8 +2364,10 @@ def _account_status(cli: _AgentCli, home: Path) -> tuple[bool | None, str]:
             return (False, 'not logged in') if logged_in is False else (
                 None, 'status unreadable')
         # Only the home's own login counts: a subscription, or a Console key.
-        if (data.get('authMethod') != 'claude.ai'
-                and data.get('apiKeySource') != '/login managed key'):
+        own = data.get('authMethod') == 'claude.ai' or (
+            data.get('authMethod') == 'api_key'
+            and data.get('apiKeySource') == '/login managed key')
+        if not own:
             return False, ('not on its own login but on '
                            f'{data.get("authMethod")}')
         who = [data.get('email'), data.get('orgName')]
@@ -2378,6 +2384,12 @@ def _account_status(cli: _AgentCli, home: Path) -> tuple[bool | None, str]:
     if any(line.startswith('Not logged in') for line in lines):
         return False, 'not logged in'
     return None, f'status unreadable (exit {r.returncode})'
+
+
+def _account_check(cli: _AgentCli, home: Path) -> tuple[bool | None, str]:
+    """``_account_status``, or why a launch would be refused before it."""
+    problem = _settings_problem(cli, home)
+    return (False, problem) if problem else _account_status(cli, home)
 
 
 def _link_shared_config(cli: _AgentCli, home: Path) -> None:
@@ -2434,12 +2446,14 @@ def _apiary_login(args: argparse.Namespace) -> None:
     home = Path(stored).expanduser()
     _APIARY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
     private = [home]   # and each directory above it that holds only accounts
-    if _APIARY_CONFIG.parent in home.parents:
-        private += [d for d in home.parents
-                    if _APIARY_CONFIG.parent in d.parents]
-    for directory in reversed(private):
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        directory.chmod(0o700)
+    config_dir = _APIARY_CONFIG.parent.resolve()
+    private += [d for d in home.parents if config_dir in d.parents]
+    try:
+        for directory in reversed(private):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            directory.chmod(0o700)
+    except OSError as exc:
+        _account_error(f'Cannot set up {stored}: {exc.strerror}')
     _link_shared_config(cli, home)
     _refuse_overriding_settings(cli, home)
 
@@ -2545,7 +2559,7 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
     accounts = _load_accounts()
     with ThreadPoolExecutor(max_workers=8) as pool:
         checks = {
-            (hive, name): pool.submit(_account_status, _AGENT_CLIS[name],
+            (hive, name): pool.submit(_account_check, _AGENT_CLIS[name],
                                       Path(entry['home']).expanduser())
             for hive, entries in accounts.items()
             for name, entry in entries.items() if 'home' in entry}
