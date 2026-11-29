@@ -567,6 +567,53 @@ window 10 in a hive session. For any window number, press backtick+`'`, enter
 the number, and press Enter. Numbered workspaces are assigned to windows in
 numeric suffix order (`wg-2` before `wg-10`).
 
+## Hive accounts
+
+Each hive in the apiary can have its own Claude and Codex account, set
+independently, and hives can share one:
+
+```bash
+hive apiary login claude                  # log this hive in to its own account
+hive apiary login codex --hive acme/infra # or another, by name or path
+hive apiary use codex acme/infra          # use that hive's account here
+hive apiary accounts                      # what every hive uses
+hive apiary logout codex                  # drop it
+
+hive claude --resume                      # start a session on this hive's account
+hive codex exec "run the tests"
+```
+
+`hive claude` and `hive codex` pass every argument on untouched and keep the
+current directory. They use the account of the apiary hive that contains it,
+so a `.local/` clone counts as part of its hive. Without an account they stop and
+print the two commands that set one.
+
+Arguments after `--` go to the CLI's own login command, which is how to set an
+API key or access token instead of a browser login:
+
+```bash
+printenv OPENAI_API_KEY | hive apiary login codex -- --with-api-key
+hive apiary login claude -- --console
+```
+
+An account is a login home of its own under `~/.config/hive/accounts/`, selected
+with `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, as in `infra/acc`. The CLI logs in to
+it and keeps the credential there or in the keychain. hive never reads, stores
+or prints one: `apiary.json` records only which home, or which other hive, each
+hive uses. Your own login (`~/.claude`, `~/.codex`) is not touched, and plain
+`claude` and `codex` still use it.
+
+Variables that would override the home's login (`ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, provider switches and base URLs) are not passed to the
+session, and hive names the ones it dropped.
+
+A CLI reads its user configuration from the same home, so each login and launch
+links yours in: `CLAUDE.md`, `settings.json`, `keybindings.json`, skills, agents
+and commands for claude, and `AGENTS.md` and skills for codex. Whatever the home
+already has is left alone, so an account can keep its own version. Session
+history, auto memory, plugins, MCP servers and codex's `config.toml` are per
+account.
+
 ## Tests
 
 Run:
