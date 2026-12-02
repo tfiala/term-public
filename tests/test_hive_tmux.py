@@ -1455,7 +1455,7 @@ class TestTurnProducerBoundary:
                 hive.subprocess, 'run', return_value=shown) as run:
             hive._set_turn_session_line('hive-0', '1⇄2 #7 ▶2')
         run.assert_called_once_with(
-            ['tmux', 'show-option', '-t', 'hive-0', '-v',
+            ['tmux', 'show-option', '-t', '=hive-0:', '-v',
              '@hive_turn_pair_line'], capture_output=True, text=True)
 
     def test_changed_pair_line_updates_session_option(self):
@@ -1466,7 +1466,7 @@ class TestTurnProducerBoundary:
                 hive.subprocess, 'run', side_effect=(shown, written)) as run:
             hive._set_turn_session_line('hive-0', '1⇄2 #7 ▶2')
         assert run.call_args_list[-1].args[0] == [
-            'tmux', 'set-option', '-t', 'hive-0',
+            'tmux', 'set-option', '-t', '=hive-0:',
             '@hive_turn_pair_line', '1⇄2 #7 ▶2']
 
     def test_terminal_tick_clears_bound_declarations(self):
@@ -2078,18 +2078,18 @@ class TestTmuxStartRenamedSession:
         assert fake.made == []
         assert 'Already in web session: client-web' in capsys.readouterr().out
 
+    @pytest.mark.parametrize('renamed', ['client-web', 'client web'])
     def test_outside_tmux_joins_the_group_of_a_renamed_session(
-            self, roots, tmp_path):
-        # The only session of hive web is renamed, and another hive's
-        # session holds the name `web-0`: join web's windows, under a name
-        # nothing has.
+            self, roots, tmp_path, renamed):
+        # The only session of hive web is renamed (a name with a space
+        # included), and another hive's session holds the name `web-0`:
+        # join web's windows, under a name nothing has.
         fake = FakeTmux({'web-0': (str(roots['other']), {'@9'}, False),
-                         'client-web': (str(roots['web']), {'@1', '@2'},
-                                        True)})
+                         renamed: (str(roots['web']), {'@1', '@2'}, True)})
         ok, execlp = _tmux_start(fake, roots['web'], tmp_path, current=None,
                                  new_window=False)
         made = [c for c in fake.calls if c[1] == 'new-session']
-        assert made == [['tmux', 'new-session', '-d', '-t', '=client-web',
+        assert made == [['tmux', 'new-session', '-d', '-t', f'={renamed}',
                          '-s', 'web-1']]
         assert fake.sessions['web-1']['windows'] == {'@1', '@2'}
         assert fake.new_windows() == []
@@ -3187,10 +3187,12 @@ class TestTmuxRestyle:
             calls.append(cmd)
             m = MagicMock()
             if cmd[:2] == ['tmux', 'list-sessions']:
-                m.stdout, m.returncode = 'infra-0\nplain\n', 0
+                # `1` is a hive session renamed to a name that a bare
+                # target would read as a window index.
+                m.stdout, m.returncode = 'infra-0\n1\nplain\n', 0
             elif cmd[:2] == ['tmux', 'show-environment']:
                 session = cmd[cmd.index('-t') + 1]
-                if session == 'infra-0':
+                if session in ('=infra-0', '=1'):
                     m.stdout, m.returncode = f'HIVE_ROOT={hive_root}\n', 0
                 else:
                     m.stdout, m.returncode = (
@@ -3207,13 +3209,17 @@ class TestTmuxRestyle:
 
         day = hive._palette_for_mode(hive._SHELL_PALETTE[0], 'day')
         style_sets = [c for c in calls if c[:2] == ['tmux', 'set']]
-        assert ['tmux', 'set', '-t', 'infra-0', 'status-style',
-                f'bg={day["background"]},fg={day["foreground"]}'] in style_sets
+        for target in ('infra-0', '1'):
+            assert ['tmux', 'set', '-t', f'={target}:', 'status-style',
+                    f'bg={day["background"]},fg={day["foreground"]}'
+                    ] in style_sets
         # The non-hive session is never styled.
-        assert all('plain' not in c for c in style_sets)
+        assert all('plain' not in a for c in style_sets for a in c)
         env_sets = [c for c in calls if c[:2] == ['tmux', 'set-environment']]
-        assert ['tmux', 'set-environment', '-t', 'infra-0',
+        assert ['tmux', 'set-environment', '-t', '=1',
                 'HIVE_COLOR_256', day['c256']] in env_sets
+        assert {c[3] for c in style_sets + env_sets} == {
+            '=infra-0', '=infra-0:', '=1', '=1:'}
         # Only the hive session's config is (re)generated.
         assert [p.name for p in (tmp_path / 'hive-tmux').iterdir()] == [
             'infra.conf']

@@ -2876,7 +2876,8 @@ def _tmux_sessions() -> list[str]:
         return []
     if r.returncode != 0:
         return []
-    return r.stdout.split()
+    # One name per line: a renamed session's name can hold spaces.
+    return r.stdout.splitlines()
 
 
 def _is_hive_session(name: str, session: str) -> bool:
@@ -4335,14 +4336,17 @@ def _turn_pair_line(snapshot: dict) -> str:
 
 def _set_turn_session_line(session: str, line: str) -> None:
     """Update the cached status line only when its value changed."""
+    # Exact target: a session renamed to `1` would otherwise be read as
+    # window index 1 of whichever session tmux takes as current.
+    target = f'={session}:'
     current = subprocess.run(
-        ['tmux', 'show-option', '-t', session, '-v', '@hive_turn_pair_line'],
+        ['tmux', 'show-option', '-t', target, '-v', '@hive_turn_pair_line'],
         capture_output=True, text=True)
     current_line = current.stdout.rstrip('\n') if current.returncode == 0 else None
     if current_line == line:
         return
     subprocess.run(
-        ['tmux', 'set-option', '-t', session, '@hive_turn_pair_line', line],
+        ['tmux', 'set-option', '-t', target, '@hive_turn_pair_line', line],
         capture_output=True)
 
 
@@ -5108,8 +5112,10 @@ def _tmux_restyle() -> None:
         return
     rewritten: set[str] = set()
     for session in r.stdout.splitlines():
+        # Exact targets, so a renamed session (`1`, say) is never mistaken
+        # for a window of another one.
         env = subprocess.run(
-            ['tmux', 'show-environment', '-t', session, 'HIVE_ROOT'],
+            ['tmux', 'show-environment', '-t', f'={session}', 'HIVE_ROOT'],
             capture_output=True, text=True)
         if env.returncode != 0 or '=' not in env.stdout:
             continue
@@ -5119,10 +5125,10 @@ def _tmux_restyle() -> None:
             _write_tmux_config(hive, color)
             rewritten.add(_short_name(hive))
         for _, opt, val in _style_option_pairs(color):
-            subprocess.run(['tmux', 'set', '-t', session, opt, val])
-        subprocess.run(['tmux', 'set-environment', '-t', session,
+            subprocess.run(['tmux', 'set', '-t', f'={session}:', opt, val])
+        subprocess.run(['tmux', 'set-environment', '-t', f'={session}',
                         'HIVE_COLOR_RGB', color['rgb']])
-        subprocess.run(['tmux', 'set-environment', '-t', session,
+        subprocess.run(['tmux', 'set-environment', '-t', f'={session}',
                         'HIVE_COLOR_256', color['c256']])
 
 

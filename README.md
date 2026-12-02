@@ -541,8 +541,8 @@ the `<hive>-<N>` pattern only names new sessions. So a session renamed with
 prefix + `$` stays in its hive: backtick + c still opens a window in it,
 `hive tmux` from outside tmux joins its group, and `hive tmux kill` kills it.
 `hive tmux --new-window` (what backtick + c runs) only ever adds a window to a
-session of its hive. Anywhere else it shows the reason in the status line and
-exits nonzero, without starting a session.
+session of its hive. Anywhere else it says why (in the status line too, when
+run inside tmux) and exits nonzero, without starting a session.
 
 To really close a hive, use `hive tmux kill [HIVE]` (or
 `hive tmux --hive HIVE kill`). It kills every session whose `HIVE_ROOT` is
