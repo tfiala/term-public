@@ -534,12 +534,22 @@ group shows the same windows. A window stays open until the last session in
 its group is gone, and detaching does not end a session. So
 `tmux kill-session -t <hive>-N` ends one view and leaves every window, and the
 agents in them, running in the others; the next `hive tmux` shows them all
-again. To really close a hive, use `hive tmux kill [HIVE]` (or
-`hive tmux --hive HIVE kill`). It kills every session named exactly
-`<hive>-<N>` whose `HIVE_ROOT` is that hive and nothing else, so
-`hive tmux kill home` never touches `home-dc-0`. A session with another hive's
-`HIVE_ROOT`, or with none (hive always sets it), is left alone and named in the
-output. It lists the sessions and the windows it will close, and asks first.
+again.
+
+A session belongs to the hive its `HIVE_ROOT` names, whatever it is called;
+the `<hive>-<N>` pattern only names new sessions. So a session renamed with
+prefix + `$` stays in its hive: backtick + c still opens a window in it,
+`hive tmux` from outside tmux joins its group, and `hive tmux kill` kills it.
+`hive tmux --new-window` (what backtick + c runs) only ever adds a window to a
+session of its hive. Anywhere else it says why (in the status line too, when
+run inside tmux) and exits nonzero, without starting a session.
+
+To really close a hive, use `hive tmux kill [HIVE]` (or
+`hive tmux --hive HIVE kill`). It kills every session whose `HIVE_ROOT` is
+that hive and nothing else, so `hive tmux kill home` never touches
+`home-dc-0`. A session named `<hive>-<N>` with another hive's `HIVE_ROOT`, or
+with none (hive always sets it), is left alone and named in the output. It
+lists the sessions and the windows it will close, and asks first.
 Without a terminal to ask on, it refuses unless given `--yes`, which skips the
 question. A window that a session outside the hive also holds stays open, and
 the output says so. It can be run from inside one of the hive's own sessions.

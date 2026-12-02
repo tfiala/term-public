@@ -212,15 +212,6 @@ class TestSessionHelpers:
     def test_next_session_num_ignores_non_numeric(self):
         assert hive._next_session_num('infra', ['infra-foo']) == 0
 
-    def test_group_exists(self):
-        assert hive._group_exists('infra', ['infra-0', 'flow-1'])
-        assert not hive._group_exists('infra', ['flow-1'])
-
-    def test_group_exists_ignores_a_hive_whose_name_extends_this_one(self):
-        # `home-dc-0` starts with `home-` but belongs to hive home-dc.
-        assert not hive._group_exists('home', ['home-dc-0'])
-        assert hive._group_exists('home-dc', ['home-dc-0'])
-
     def test_is_hive_session_needs_exactly_name_dash_number(self):
         assert hive._is_hive_session('home', 'home-0')
         assert hive._is_hive_session('home', 'home-10')
@@ -1464,7 +1455,7 @@ class TestTurnProducerBoundary:
                 hive.subprocess, 'run', return_value=shown) as run:
             hive._set_turn_session_line('hive-0', '1⇄2 #7 ▶2')
         run.assert_called_once_with(
-            ['tmux', 'show-option', '-t', 'hive-0', '-v',
+            ['tmux', 'show-option', '-t', '=hive-0:', '-v',
              '@hive_turn_pair_line'], capture_output=True, text=True)
 
     def test_changed_pair_line_updates_session_option(self):
@@ -1475,7 +1466,7 @@ class TestTurnProducerBoundary:
                 hive.subprocess, 'run', side_effect=(shown, written)) as run:
             hive._set_turn_session_line('hive-0', '1⇄2 #7 ▶2')
         assert run.call_args_list[-1].args[0] == [
-            'tmux', 'set-option', '-t', 'hive-0',
+            'tmux', 'set-option', '-t', '=hive-0:',
             '@hive_turn_pair_line', '1⇄2 #7 ▶2']
 
     def test_terminal_tick_clears_bound_declarations(self):
@@ -1800,138 +1791,17 @@ class TestUsedWorkspaces:
         assert used == set()
 
 
-# --- _tmux_start (non-exec paths) --------------------------------------------
-
-
-class TestTmuxStartNewWindow:
-    def _run_new_window(self, fake_hive, panes):
-        runs = []
-
-        def fake_run(cmd, **kw):
-            runs.append(cmd)
-            return MagicMock(returncode=0, stdout='')
-
-        with patch.object(hive, '_current_session', return_value='infra-0'), \
-             patch.object(hive, '_tmux_sessions', return_value=['infra-0']), \
-             patch.object(hive, '_windows_in_session', return_value=panes), \
-             patch.object(hive.subprocess, 'run', side_effect=fake_run):
-            hive._tmux_start(fake_hive, hive._SHELL_PALETTE[0], new_window=True)
-        return runs
-
-    def test_new_window_picks_unused_workspace(self, fake_hive):
-        runs = self._run_new_window(fake_hive, [str(fake_hive / 'widget-1')])
-        assert len(runs) == 1
-        cmd = runs[0]
-        # Opens a window on the first unused workspace (widget-2)...
-        assert cmd[:6] == ['tmux', 'new-window', '-t', 'infra-0',
-                           '-c', str(fake_hive / 'widget-2')]
-        # ...with the HIVE_* env seeded at creation time.
-        assert '-e' in cmd
-        assert 'HIVE_NAME=infra' in cmd
-        assert 'HIVE_NUMBER=2' in cmd
-
-    def test_new_window_skips_workspace_with_pane_in_subdir(self, fake_hive):
-        # widget-1 has a pane sitting in a subdirectory — it must still be
-        # treated as used, so the new window lands on widget-2, not a
-        # duplicate widget-1 (ADR-0063 review finding P2).
-        runs = self._run_new_window(
-            fake_hive, [str(fake_hive / 'widget-1' / 'scripts')])
-        assert len(runs) == 1
-        assert runs[0][:6] == ['tmux', 'new-window', '-t', 'infra-0',
-                               '-c', str(fake_hive / 'widget-2')]
-
-    def test_new_window_falls_back_to_hive_root(self, fake_hive):
-        # Every workspace already windowed — open in the hive root, no
-        # HIVE_NUMBER, no error.
-        panes = [str(fake_hive / f'widget-{n}') for n in (1, 2, 3)]
-        runs = self._run_new_window(fake_hive, panes)
-        assert len(runs) == 1
-        assert runs[0][:6] == ['tmux', 'new-window', '-t', 'infra-0',
-                               '-c', str(fake_hive)]
-        assert not any(a.startswith('HIVE_NUMBER=') for a in runs[0])
-
-    def test_already_in_session_without_new_window_is_noop(self, fake_hive, capsys):
-        with patch.object(hive, '_current_session', return_value='infra-0'), \
-             patch.object(hive, '_tmux_sessions', return_value=['infra-0']), \
-             patch.object(hive.subprocess, 'run') as run:
-            hive._tmux_start(fake_hive, hive._SHELL_PALETTE[0], new_window=False)
-        run.assert_not_called()
-        assert 'Already in infra session' in capsys.readouterr().out
-
-
-class TestTmuxStartKeepsHivesApart:
-    """Hive `home` must not join, or add windows to, hive `home-dc`."""
-
-    @pytest.fixture
-    def home(self, tmp_path):
-        root = tmp_path / 'home'
-        (root / 'home-1' / '.git').mkdir(parents=True)
-        return root
-
-    def _start(self, home, tmp_path, current, new_window):
-        runs = []
-
-        def fake_run(cmd, **kw):
-            runs.append(cmd)
-            return MagicMock(returncode=0, stdout='', stderr='')
-
-        with patch.object(hive, '_current_session', return_value=current), \
-             patch.object(hive, '_tmux_sessions',
-                          return_value=['home-dc-0', 'home-dc-1']), \
-             patch.object(hive, '_TMUX_DIR', tmp_path / 'hive-tmux'), \
-             patch.object(hive, '_tmux_refresh_labels'), \
-             patch.object(hive, '_tmux_turn_refresh'), \
-             patch.object(hive.os, 'execlp') as execlp, \
-             patch.object(hive.subprocess, 'run', side_effect=fake_run):
-            hive._tmux_start(home, hive._SHELL_PALETTE[0],
-                             new_window=new_window)
-        return runs, execlp
-
-    def test_new_session_does_not_join_home_dc_group(self, home, tmp_path):
-        runs, execlp = self._start(home, tmp_path, None, False)
-        new = [c for c in runs if c[:2] == ['tmux', 'new-session']]
-        assert new and new[0][:5] == ['tmux', 'new-session', '-d', '-s',
-                                      'home-0']
-        assert not any('home-dc-0' in c or 'home-dc-1' in c for c in runs)
-        execlp.assert_called_once_with(
-            'tmux', 'tmux', 'attach-session', '-t', 'home-0')
-
-    def test_joins_its_own_group_even_when_listed_after_home_dc(
-            self, home, tmp_path):
-        runs = []
-
-        def fake_run(cmd, **kw):
-            runs.append(cmd)
-            return MagicMock(returncode=0, stdout='', stderr='')
-
-        with patch.object(hive, '_current_session', return_value=None), \
-             patch.object(hive, '_tmux_sessions',
-                          return_value=['home-dc-0', 'home-1']), \
-             patch.object(hive, '_TMUX_DIR', tmp_path / 'hive-tmux'), \
-             patch.object(hive, '_tmux_refresh_labels'), \
-             patch.object(hive, '_tmux_turn_refresh'), \
-             patch.object(hive.os, 'execlp'), \
-             patch.object(hive.subprocess, 'run', side_effect=fake_run):
-            hive._tmux_start(home, hive._SHELL_PALETTE[0], new_window=False)
-        new = [c for c in runs if c[:2] == ['tmux', 'new-session']]
-        assert new == [['tmux', 'new-session', '-d', '-t', 'home-1',
-                        '-s', 'home-2']]
-
-    def test_new_window_from_home_dc_session_does_not_land_there(
-            self, home, tmp_path):
-        runs, _ = self._start(home, tmp_path, 'home-dc-0', True)
-        assert not any(c[:2] == ['tmux', 'new-window'] and 'home-dc-0' in c
-                       for c in runs)
-
-
-# --- hive tmux kill ----------------------------------------------------------
+# --- a fake tmux server for _tmux_start and _tmux_kill -----------------------
 
 
 class FakeTmux:
-    """Just enough of a tmux server for `_tmux_kill`, recording every kill.
+    """Just enough of a tmux server for `_tmux_start` and `_tmux_kill`.
 
     `sessions` maps a session name to (HIVE_ROOT or None, window ids,
-    attached). Every session target must be exact (`=name`).
+    attached). A session target must be exact (`=name`), except one hive
+    made in this run under its own `<hive>-<N>` name. Every call is kept in
+    `calls`, every kill in `kills` and every status-line message in
+    `messages`.
     """
 
     def __init__(self, sessions, list_error=None):
@@ -1943,8 +1813,14 @@ class FakeTmux:
         self.unreadable: set[str] = set()
         # Raw `show-environment` output for a session, e.g. '-HIVE_ROOT'.
         self.env_lines: dict[str, str] = {}
+        # Pane paths `list-windows -t =<session>` reports.
+        self.panes: dict[str, list[str]] = {}
         self.fail_kill: set[str] = set()
+        self.fail_new_window = False
+        self.calls: list[list[str]] = []
         self.kills: list[str] = []
+        self.made: list[str] = []
+        self.messages: list[str] = []
 
     @staticmethod
     def _done(returncode=0, stdout='', stderr=''):
@@ -1955,12 +1831,21 @@ class FakeTmux:
         assert target.startswith('='), f'inexact tmux target: {cmd}'
         return target[1:]
 
+    def new_windows(self):
+        return [c for c in self.calls if c[1] == 'new-window']
+
     def run(self, cmd, **kw):
         assert cmd[0] == 'tmux', cmd
+        self.calls.append(cmd)
         verb = cmd[1]
         if verb == 'list-sessions':
             if self.list_error:
                 return self._done(1, stderr=self.list_error)
+            fmt = cmd[cmd.index('-F') + 1]
+            if fmt == '#{session_name}':
+                return self._done(stdout=''.join(
+                    f'{name}\n' for name in self.sessions))
+            assert fmt == '#{session_name}\t#{session_attached}', cmd
             return self._done(stdout=''.join(
                 f'{name}\t{1 if s["attached"] else 0}\n'
                 for name, s in self.sessions.items()))
@@ -1975,13 +1860,43 @@ class FakeTmux:
                 return self._done(1, stderr='unknown variable: HIVE_ROOT')
             return self._done(stdout=f'HIVE_ROOT={root}\n')
         if verb == 'list-windows':
-            assert '-a' in cmd
+            if '-a' not in cmd:
+                name = self._exact_target(cmd)
+                return self._done(stdout=''.join(
+                    f'{pane}\n' for pane in self.panes.get(name, [])))
             if self.windows_error:
                 return self._done(1, stderr=self.windows_error)
             return self._done(stdout=''.join(
                 f'{name}\t{window}\n'
                 for name, s in self.sessions.items()
                 for window in sorted(s['windows'])))
+        if verb == 'new-window':
+            target = cmd[cmd.index('-t') + 1]
+            if target in self.made:
+                name = target
+            else:
+                assert target.startswith('=') and target.endswith(':'), (
+                    f'inexact tmux target: {cmd}')
+                name = target[1:-1]
+            if self.fail_new_window:
+                return self._done(1, stderr='create window failed')
+            self.sessions[name]['windows'].add(f'@{len(self.calls)}')
+            return self._done()
+        if verb == 'new-session':
+            name = cmd[cmd.index('-s') + 1]
+            assert name not in self.sessions, f'duplicate session: {cmd}'
+            windows = ({f'@{len(self.calls)}'} if '-t' not in cmd else
+                       self.sessions[self._exact_target(cmd)]['windows'])
+            self.sessions[name] = {'root': None, 'windows': windows,
+                                   'attached': False}
+            self.made.append(name)
+            return self._done()
+        if verb == 'display-message':
+            assert '-p' not in cmd, cmd
+            self.messages.append(cmd[-1])
+            return self._done()
+        if verb in ('source-file', 'select-window'):
+            return self._done()
         if verb == 'kill-session':
             name = self._exact_target(cmd)
             self.kills.append(name)
@@ -1990,6 +1905,253 @@ class FakeTmux:
             del self.sessions[name]
             return self._done()
         raise AssertionError(f'unexpected tmux call: {cmd}')
+
+
+# --- _tmux_start (non-exec paths) --------------------------------------------
+
+
+def _tmux_start(fake, root, tmp_path, *, current, new_window):
+    """Run `_tmux_start` against `fake`, from session `current` (or none)."""
+    with patch.object(hive.subprocess, 'run', side_effect=fake.run), \
+         patch.object(hive, '_current_session', return_value=current), \
+         patch.object(hive, '_TMUX_DIR', tmp_path / 'hive-tmux'), \
+         patch.object(hive, '_tmux_refresh_labels'), \
+         patch.object(hive, '_tmux_turn_refresh'), \
+         patch.object(hive.os, 'execlp') as execlp:
+        ok = hive._tmux_start(root, hive._SHELL_PALETTE[0],
+                              new_window=new_window)
+    return ok, execlp
+
+
+class TestTmuxStartNewWindow:
+    def _run_new_window(self, fake_hive, tmp_path, panes, current='infra-0'):
+        fake = FakeTmux({current: (str(fake_hive), {'@1'}, True)})
+        fake.panes[current] = panes
+        ok, execlp = _tmux_start(fake, fake_hive, tmp_path, current=current,
+                                 new_window=True)
+        assert ok
+        execlp.assert_not_called()
+        assert fake.made == []
+        return fake.new_windows()
+
+    def test_new_window_picks_unused_workspace(self, fake_hive, tmp_path):
+        runs = self._run_new_window(fake_hive, tmp_path,
+                                    [str(fake_hive / 'widget-1')])
+        assert len(runs) == 1
+        cmd = runs[0]
+        # Opens a window on the first unused workspace (widget-2)...
+        assert cmd[:6] == ['tmux', 'new-window', '-t', '=infra-0:',
+                           '-c', str(fake_hive / 'widget-2')]
+        # ...with the HIVE_* env seeded at creation time.
+        assert '-e' in cmd
+        assert 'HIVE_NAME=infra' in cmd
+        assert 'HIVE_NUMBER=2' in cmd
+
+    def test_new_window_skips_workspace_with_pane_in_subdir(
+            self, fake_hive, tmp_path):
+        # widget-1 has a pane sitting in a subdirectory — it must still be
+        # treated as used, so the new window lands on widget-2, not a
+        # duplicate widget-1 (ADR-0063 review finding P2).
+        runs = self._run_new_window(
+            fake_hive, tmp_path, [str(fake_hive / 'widget-1' / 'scripts')])
+        assert len(runs) == 1
+        assert runs[0][:6] == ['tmux', 'new-window', '-t', '=infra-0:',
+                               '-c', str(fake_hive / 'widget-2')]
+
+    def test_new_window_falls_back_to_hive_root(self, fake_hive, tmp_path):
+        # Every workspace already windowed — open in the hive root, no
+        # HIVE_NUMBER, no error.
+        panes = [str(fake_hive / f'widget-{n}') for n in (1, 2, 3)]
+        runs = self._run_new_window(fake_hive, tmp_path, panes)
+        assert len(runs) == 1
+        assert runs[0][:6] == ['tmux', 'new-window', '-t', '=infra-0:',
+                               '-c', str(fake_hive)]
+        assert not any(a.startswith('HIVE_NUMBER=') for a in runs[0])
+
+    def test_failed_new_window_is_a_failure(self, fake_hive, tmp_path):
+        fake = FakeTmux({'infra-0': (str(fake_hive), {'@1'}, True)})
+        fake.fail_new_window = True
+        ok, _ = _tmux_start(fake, fake_hive, tmp_path, current='infra-0',
+                            new_window=True)
+        assert not ok and len(fake.new_windows()) == 1
+
+    def test_already_in_session_without_new_window_is_noop(
+            self, fake_hive, tmp_path, capsys):
+        fake = FakeTmux({'infra-0': (str(fake_hive), {'@1'}, True)})
+        ok, execlp = _tmux_start(fake, fake_hive, tmp_path,
+                                 current='infra-0', new_window=False)
+        assert ok
+        execlp.assert_not_called()
+        assert [c[1] for c in fake.calls] == ['show-environment']
+        assert 'Already in infra session' in capsys.readouterr().out
+
+
+class TestTmuxStartRenamedSession:
+    """A session is the hive's by its HIVE_ROOT, whatever it is called."""
+
+    @pytest.fixture
+    def roots(self, tmp_path):
+        roots = {'web': tmp_path / 'web', 'other': tmp_path / 'other'}
+        for root in roots.values():
+            for n in (1, 2):
+                (root / f'{root.name}-{n}' / '.git').mkdir(parents=True)
+        return roots
+
+    @pytest.mark.parametrize('renamed', ['client-web', '1', 'web'])
+    def test_new_window_lands_in_a_renamed_session(self, roots, tmp_path,
+                                                   renamed):
+        # `1` would read as window index 1 and `web` could prefix-match a
+        # `web-*` session: the target must be the exact session.
+        web = roots['web']
+        fake = FakeTmux({renamed: (str(web), {'@1'}, True),
+                         'web-3': (str(roots['other']), {'@9'}, False)})
+        fake.panes[renamed] = [str(web / 'web-1')]
+        ok, execlp = _tmux_start(fake, web, tmp_path, current=renamed,
+                                 new_window=True)
+        assert ok
+        execlp.assert_not_called()
+        assert set(fake.sessions) == {renamed, 'web-3'}
+        assert [c[:6] for c in fake.new_windows()] == [
+            ['tmux', 'new-window', '-t', f'={renamed}:',
+             '-c', str(web / 'web-2')]]
+        assert len(fake.sessions[renamed]['windows']) == 2
+
+    @pytest.mark.parametrize('owner', [None, 'other'])
+    def test_new_window_outside_the_hive_makes_nothing(
+            self, roots, tmp_path, monkeypatch, capsys, owner):
+        # The session is the backtick+c caller's, but its HIVE_ROOT is
+        # missing or another hive's: say why, open nothing, make nothing.
+        monkeypatch.setenv('TMUX', '/tmp/tmux-test/default,1,0')
+        root = None if owner is None else str(roots[owner])
+        fake = FakeTmux({'scratch': (root, {'@1'}, True),
+                         'web-0': (str(roots['web']), {'@2'}, False)})
+        ok, execlp = _tmux_start(fake, roots['web'], tmp_path,
+                                 current='scratch', new_window=True)
+        assert not ok
+        execlp.assert_not_called()
+        assert fake.made == [] and fake.new_windows() == []
+        assert set(fake.sessions) == {'scratch', 'web-0'}
+        why = ('session scratch has no HIVE_ROOT' if owner is None else
+               f'session scratch belongs to hive {roots["other"]}')
+        assert fake.messages == [f'hive web: no new window: {why}.']
+        assert why in capsys.readouterr().err
+
+    def test_new_window_with_unreadable_hive_root_makes_nothing(
+            self, roots, tmp_path, monkeypatch):
+        monkeypatch.setenv('TMUX', '/tmp/tmux-test/default,1,0')
+        fake = FakeTmux({'client-web': (str(roots['web']), {'@1'}, True)})
+        fake.unreadable.add('client-web')
+        ok, _ = _tmux_start(fake, roots['web'], tmp_path,
+                            current='client-web', new_window=True)
+        assert not ok
+        assert fake.made == [] and fake.new_windows() == []
+        assert fake.messages == [
+            'hive web: no new window: could not read the HIVE_ROOT of '
+            'session client-web.']
+
+    def test_new_window_outside_tmux_makes_nothing(self, roots, tmp_path,
+                                                   monkeypatch, capsys):
+        monkeypatch.delenv('TMUX', raising=False)
+        fake = FakeTmux({'web-0': (str(roots['web']), {'@1'}, False)})
+        ok, execlp = _tmux_start(fake, roots['web'], tmp_path, current=None,
+                                 new_window=True)
+        assert not ok
+        execlp.assert_not_called()
+        assert fake.calls == []
+        assert 'not running inside a tmux session' in capsys.readouterr().err
+
+    def test_status_line_message_keeps_a_hash_literal(self, roots, tmp_path,
+                                                      monkeypatch):
+        monkeypatch.setenv('TMUX', '/tmp/tmux-test/default,1,0')
+        fake = FakeTmux({'#{host}': (None, {'@1'}, True)})
+        _tmux_start(fake, roots['web'], tmp_path, current='#{host}',
+                    new_window=True)
+        assert fake.messages == [
+            'hive web: no new window: session ##{host} has no HIVE_ROOT.']
+
+    def test_already_in_a_renamed_session(self, roots, tmp_path, capsys):
+        fake = FakeTmux({'client-web': (str(roots['web']), {'@1'}, True)})
+        ok, execlp = _tmux_start(fake, roots['web'], tmp_path,
+                                 current='client-web', new_window=False)
+        assert ok
+        execlp.assert_not_called()
+        assert fake.made == []
+        assert 'Already in web session: client-web' in capsys.readouterr().out
+
+    @pytest.mark.parametrize('renamed', ['client-web', 'client web'])
+    def test_outside_tmux_joins_the_group_of_a_renamed_session(
+            self, roots, tmp_path, renamed):
+        # The only session of hive web is renamed (a name with a space
+        # included), and another hive's session holds the name `web-0`:
+        # join web's windows, under a name nothing has.
+        fake = FakeTmux({'web-0': (str(roots['other']), {'@9'}, False),
+                         renamed: (str(roots['web']), {'@1', '@2'}, True)})
+        ok, execlp = _tmux_start(fake, roots['web'], tmp_path, current=None,
+                                 new_window=False)
+        made = [c for c in fake.calls if c[1] == 'new-session']
+        assert made == [['tmux', 'new-session', '-d', '-t', f'={renamed}',
+                         '-s', 'web-1']]
+        assert fake.sessions['web-1']['windows'] == {'@1', '@2'}
+        assert fake.new_windows() == []
+        execlp.assert_called_once_with(
+            'tmux', 'tmux', 'attach-session', '-t', 'web-1')
+
+    def test_another_hives_session_is_no_group_to_join(self, roots,
+                                                        tmp_path):
+        fake = FakeTmux({'web-0': (str(roots['other']), {'@9'}, False),
+                         'notes': (None, {'@8'}, False)})
+        _tmux_start(fake, roots['web'], tmp_path, current=None,
+                    new_window=False)
+        made = [c for c in fake.calls if c[1] == 'new-session']
+        assert len(made) == 1 and '-t' not in made[0]
+        assert made[0][:5] == ['tmux', 'new-session', '-d', '-s', 'web-1']
+
+
+class TestTmuxStartKeepsHivesApart:
+    """Hive `home` must not join, or add windows to, hive `home-dc`."""
+
+    @pytest.fixture
+    def roots(self, tmp_path):
+        home = tmp_path / 'home'
+        (home / 'home-1' / '.git').mkdir(parents=True)
+        dc = tmp_path / 'home-dc'
+        dc.mkdir()
+        return home, dc
+
+    def test_new_session_does_not_join_home_dc_group(self, roots, tmp_path):
+        home, dc = roots
+        fake = FakeTmux({'home-dc-0': (str(dc), {'@7'}, True),
+                         'home-dc-1': (str(dc), {'@7'}, False)})
+        _, execlp = _tmux_start(fake, home, tmp_path, current=None,
+                                new_window=False)
+        new = [c for c in fake.calls if c[1] == 'new-session']
+        assert new and new[0][:5] == ['tmux', 'new-session', '-d', '-s',
+                                      'home-0']
+        assert not any('-t' in c for c in new)
+        execlp.assert_called_once_with(
+            'tmux', 'tmux', 'attach-session', '-t', 'home-0')
+
+    def test_joins_its_own_group_even_when_listed_after_home_dc(
+            self, roots, tmp_path):
+        home, dc = roots
+        fake = FakeTmux({'home-dc-0': (str(dc), {'@7'}, False),
+                         'home-1': (str(home), {'@1'}, False)})
+        _tmux_start(fake, home, tmp_path, current=None, new_window=False)
+        new = [c for c in fake.calls if c[1] == 'new-session']
+        assert new == [['tmux', 'new-session', '-d', '-t', '=home-1',
+                        '-s', 'home-2']]
+
+    def test_new_window_from_home_dc_session_does_not_land_there(
+            self, roots, tmp_path):
+        home, dc = roots
+        fake = FakeTmux({'home-dc-0': (str(dc), {'@7'}, True)})
+        ok, _ = _tmux_start(fake, home, tmp_path, current='home-dc-0',
+                            new_window=True)
+        assert not ok
+        assert fake.new_windows() == [] and fake.made == []
+
+
+# --- hive tmux kill ----------------------------------------------------------
 
 
 class TestTmuxKill:
@@ -2010,19 +2172,33 @@ class TestTmuxKill:
             ok = hive._tmux_kill(root, assume_yes=yes)
         return ok, asked
 
-    def test_kills_only_sessions_named_exactly_hive_dash_number(self, hives):
+    def test_kills_the_hives_sessions_by_hive_root_not_name(self, hives,
+                                                            capsys):
+        # A session renamed with prefix + `$` keeps its HIVE_ROOT, so it is
+        # still the hive's; a name that looks like the hive's proves nothing.
         home, dc = str(hives['home']), str(hives['home-dc'])
+        other = str(hives['other-home'])
         fake = FakeTmux({
             'home-0': (home, {'@1'}, True),
-            'home-10': (home, {'@1'}, False),
+            'client-home': (home, {'@1'}, False),
+            '1': (home, {'@1'}, False),
+            'home-01': (home, {'@1'}, False),
             'home-dc-0': (dc, {'@7'}, True),
             'home-dc-1': (dc, {'@7'}, False),
-            'home-x': (home, {'@9'}, False),
+            'home-3': (other, {'@4'}, False),
+            'renamed-elsewhere': (other, {'@4'}, False),
+            'notes': (None, {'@5'}, False),
         })
         ok, _ = self._kill(fake, hives['home'])
         assert ok
-        assert sorted(fake.kills) == ['home-0', 'home-10']
-        assert set(fake.sessions) == {'home-dc-0', 'home-dc-1', 'home-x'}
+        assert sorted(fake.kills) == ['1', 'client-home', 'home-0', 'home-01']
+        assert set(fake.sessions) == {'home-dc-0', 'home-dc-1', 'home-3',
+                                      'renamed-elsewhere', 'notes'}
+        out = capsys.readouterr().out
+        # Only the session named like the hive's is explained.
+        assert f'Leaving home-3 alone: its HIVE_ROOT is {other}' in out
+        assert 'renamed-elsewhere' not in out and 'notes' not in out
+        assert 'home-dc' not in out
 
     def test_killing_home_dc_leaves_home_running(self, hives):
         home, dc = str(hives['home']), str(hives['home-dc'])
@@ -2080,12 +2256,24 @@ class TestTmuxKill:
         assert ok and fake.kills == []
         assert 'No tmux sessions for hive home' in capsys.readouterr().out
 
-    def test_hand_made_leading_zero_name_is_not_a_candidate(self, hives):
+    def test_renamed_session_is_killed_last_when_current(self, hives):
+        home = str(hives['home'])
+        fake = FakeTmux({'client-home': (home, {'@1'}, True),
+                         'home-1': (home, {'@1'}, False)})
+        ok, _ = self._kill(fake, hives['home'], current='client-home')
+        assert ok and fake.kills == ['home-1', 'client-home']
+
+    def test_unreadable_session_of_any_name_fails_the_kill(self, hives,
+                                                           capsys):
+        # Any session could be a renamed one of this hive's.
         home = str(hives['home'])
         fake = FakeTmux({'home-0': (home, {'@1'}, False),
-                         'home-01': (home, {'@2'}, False)})
+                         'client-x': (home, {'@2'}, False)})
+        fake.unreadable.add('client-x')
         ok, _ = self._kill(fake, hives['home'])
-        assert ok and fake.kills == ['home-0']
+        assert not ok and fake.kills == ['home-0']
+        assert 'Leaving client-x alone: could not read its HIVE_ROOT' in (
+            capsys.readouterr().err)
 
     def test_every_candidate_unreadable_is_an_error(self, hives, capsys):
         home = str(hives['home'])
@@ -2118,15 +2306,14 @@ class TestTmuxKill:
         assert 'Could not kill home-1' in capsys.readouterr().err
 
     @pytest.mark.parametrize('leaf', ['a.b', 'a:b'])
-    def test_name_tmux_rewrites_is_refused(self, tmp_path, capsys, leaf):
-        # tmux runs hive `a.b`'s sessions as `a_b-N`, so matching `a.b-N`
-        # would always report a false "nothing to kill".
+    def test_name_tmux_rewrites_is_found_by_hive_root(self, tmp_path, leaf):
+        # tmux runs hive `a.b`'s sessions as `a_b-N`; HIVE_ROOT still
+        # names the hive.
         root = tmp_path / leaf
         root.mkdir()
         fake = FakeTmux({'a_b-0': (str(root), {'@1'}, False)})
         ok, _ = self._kill(fake, root)
-        assert not ok and fake.kills == []
-        assert "rewrites '.' and ':'" in capsys.readouterr().err
+        assert ok and fake.kills == ['a_b-0']
 
     def test_unreadable_hive_root_is_left_alone_and_fails(self, hives, capsys):
         home = str(hives['home'])
@@ -2289,7 +2476,77 @@ class TestTmuxKillCli:
         assert args.kill_hive == 'home'
 
 
+class TestTmuxStartCli:
+    @pytest.mark.parametrize('started', [True, False])
+    def test_refused_new_window_exits_nonzero(self, monkeypatch, started):
+        monkeypatch.setattr(sys, 'argv', ['hive', 'tmux', '--hive', 'home',
+                                          '--new-window'])
+        with patch.object(hive, '_tmux_available', return_value=True), \
+             patch.object(hive, '_resolve_tmux_hive',
+                          return_value=Path('/hives/home')), \
+             patch.object(hive, '_hive_color'), \
+             patch.object(hive, '_appearance_mode'), \
+             patch.object(hive, '_palette_for_mode', return_value={}), \
+             patch.object(hive, '_tmux_start', return_value=started) as start:
+            if started:
+                hive.main()
+            else:
+                with pytest.raises(SystemExit) as exc:
+                    hive.main()
+                assert exc.value.code == 1
+        assert start.call_args.kwargs == {'new_window': True}
+
+
 # --- tmux-backed probe -------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which('tmux') is None, reason='tmux not installed')
+class TestRenamedSessionTmuxProbe:
+    def test_backtick_c_opens_a_window_in_a_renamed_session(
+            self, fake_hive, tmp_path):
+        # The real backtick+c command, run by a real tmux in a hive session
+        # renamed to `1` (which a bare `-t 1` would read as window index 1).
+        socket = f'hive-renamed-{os.getpid()}-{time.time_ns()}'
+        probe_home = tmp_path / 'home'
+        (probe_home / '.tmux').mkdir(parents=True)
+        (probe_home / '.tmux' / 'tmux.conf').touch()
+        probe_bin = tmp_path / 'bin'
+        probe_bin.mkdir()
+        (probe_bin / 'hive').symlink_to(_SCRIPTS_DIR / 'hive.py')
+        probe_env = {
+            **os.environ,
+            'HOME': str(probe_home),
+            'PATH': f'{probe_bin}{os.pathsep}{os.environ["PATH"]}',
+        }
+        probe_env.pop('TMUX', None)
+        with patch.object(hive, '_TMUX_DIR', tmp_path / 'hive-tmux'):
+            config = hive._write_tmux_config(
+                fake_hive, hive._SHELL_PALETTE[0])
+        bind_c = next(line for line in config.read_text().splitlines()
+                      if line.startswith('bind c run-shell '))
+        backtick_c = bind_c[bind_c.index("'") + 1:bind_c.rindex("'")]
+
+        def tmux(*argv, check=True):
+            return subprocess.run(['tmux', '-L', socket, *argv], check=check,
+                                  capture_output=True, text=True,
+                                  env=probe_env)
+
+        try:
+            tmux('new-session', '-d', '-s', 'infra-0',
+                 '-c', str(fake_hive / 'widget-1'))
+            tmux('source-file', '-t', 'infra-0', str(config))
+            tmux('rename-session', '-t', '=infra-0', '1')
+            ran = tmux('run-shell', '-t', '=1:', backtick_c, check=False)
+            assert ran.returncode == 0, (ran.stdout, ran.stderr)
+            sessions = tmux('list-sessions', '-F', '#{session_name}')
+            assert sessions.stdout.split() == ['1']
+            panes = tmux('list-windows', '-t', '=1',
+                         '-F', '#{pane_current_path}').stdout.split('\n')
+            assert [Path(p).resolve() for p in panes if p] == [
+                (fake_hive / f'widget-{n}').resolve() for n in (1, 2)]
+        finally:
+            subprocess.run(['tmux', '-L', socket, 'kill-server'],
+                           capture_output=True, env=probe_env)
 
 
 @pytest.mark.skipif(shutil.which('tmux') is None, reason='tmux not installed')
@@ -2930,10 +3187,12 @@ class TestTmuxRestyle:
             calls.append(cmd)
             m = MagicMock()
             if cmd[:2] == ['tmux', 'list-sessions']:
-                m.stdout, m.returncode = 'infra-0\nplain\n', 0
+                # `1` is a hive session renamed to a name that a bare
+                # target would read as a window index.
+                m.stdout, m.returncode = 'infra-0\n1\nplain\n', 0
             elif cmd[:2] == ['tmux', 'show-environment']:
                 session = cmd[cmd.index('-t') + 1]
-                if session == 'infra-0':
+                if session in ('=infra-0', '=1'):
                     m.stdout, m.returncode = f'HIVE_ROOT={hive_root}\n', 0
                 else:
                     m.stdout, m.returncode = (
@@ -2950,13 +3209,17 @@ class TestTmuxRestyle:
 
         day = hive._palette_for_mode(hive._SHELL_PALETTE[0], 'day')
         style_sets = [c for c in calls if c[:2] == ['tmux', 'set']]
-        assert ['tmux', 'set', '-t', 'infra-0', 'status-style',
-                f'bg={day["background"]},fg={day["foreground"]}'] in style_sets
+        for target in ('infra-0', '1'):
+            assert ['tmux', 'set', '-t', f'={target}:', 'status-style',
+                    f'bg={day["background"]},fg={day["foreground"]}'
+                    ] in style_sets
         # The non-hive session is never styled.
-        assert all('plain' not in c for c in style_sets)
+        assert all('plain' not in a for c in style_sets for a in c)
         env_sets = [c for c in calls if c[:2] == ['tmux', 'set-environment']]
-        assert ['tmux', 'set-environment', '-t', 'infra-0',
+        assert ['tmux', 'set-environment', '-t', '=1',
                 'HIVE_COLOR_256', day['c256']] in env_sets
+        assert {c[3] for c in style_sets + env_sets} == {
+            '=infra-0', '=infra-0:', '=1', '=1:'}
         # Only the hive session's config is (re)generated.
         assert [p.name for p in (tmp_path / 'hive-tmux').iterdir()] == [
             'infra.conf']
