@@ -2880,19 +2880,22 @@ def _tmux_sessions() -> list[str]:
 
 
 def _is_hive_session(name: str, session: str) -> bool:
-    """True if `session` is one of hive `name`'s sessions: exactly `<name>-<N>`.
+    """True if `session` has the name hive gives hive `name`'s sessions.
 
-    A prefix test is not enough. Hive `home-dc`'s sessions (`home-dc-0`)
-    start with `home-`, so a prefix test would hand them to hive `home`.
-    `N` is written the way hive numbers sessions: from 0, with no leading
-    zeros, so a hand-made `home-01` never qualifies.
+    That name is exactly `<name>-<N>`. It is only the rule for naming a new
+    session: a session belongs to the hive its HIVE_ROOT names, whatever it
+    is called (`_sessions_of_hive`). A prefix test is not enough. Hive
+    `home-dc`'s sessions (`home-dc-0`) start with `home-`, so a prefix test
+    would number them as hive `home`'s. `N` is written the way hive numbers
+    sessions: from 0, with no leading zeros, so a hand-made `home-01` never
+    qualifies.
     """
     return re.fullmatch(rf'{re.escape(name)}-(?:0|[1-9][0-9]*)',
                         session) is not None
 
 
 def _hive_sessions(name: str, sessions: list[str]) -> list[str]:
-    """The sessions in `sessions` that belong to hive `name`, in order."""
+    """The sessions in `sessions` named like hive `name`'s, in order."""
     return [s for s in sessions if _is_hive_session(name, s)]
 
 
@@ -2902,9 +2905,16 @@ def _next_session_num(name: str, sessions: list[str]) -> int:
     return max(nums) + 1 if nums else 0
 
 
-def _group_exists(name: str, sessions: list[str]) -> bool:
-    """True if a session for this hive already exists."""
-    return bool(_hive_sessions(name, sessions))
+def _sessions_of_hive(root: Path, sessions: list[str]) -> list[str]:
+    """The sessions in `sessions` whose HIVE_ROOT is hive `root`, in order.
+
+    `hive tmux` sets HIVE_ROOT on every session it makes, and renaming a
+    session (prefix + `$`) keeps it, so this finds the hive's sessions
+    whatever they are called. A session whose HIVE_ROOT cannot be read is
+    not counted. `root` must be resolved.
+    """
+    return [s for s in sessions
+            if _tmux_session_hive_root(s) == ('set', root)]
 
 
 def _current_session() -> str | None:
@@ -2925,7 +2935,7 @@ def _windows_in_session(session: str) -> list[str]:
     """Return the pane paths of every window in a session."""
     try:
         r = subprocess.run(
-            ['tmux', 'list-windows', '-t', session,
+            ['tmux', 'list-windows', '-t', f'={session}',
              '-F', '#{pane_current_path}'],
             capture_output=True, text=True,
         )
@@ -5001,8 +5011,10 @@ def cmd_tmux(args: argparse.Namespace) -> None:
         return
 
     hive = _require_tmux_hive(getattr(args, 'hive', None))
-    _tmux_start(hive, _palette_for_mode(_hive_color(hive), _appearance_mode()),
-                new_window=getattr(args, 'new_window', False))
+    if not _tmux_start(hive,
+                       _palette_for_mode(_hive_color(hive), _appearance_mode()),
+                       new_window=getattr(args, 'new_window', False)):
+        sys.exit(1)
 
 
 def _require_tmux_hive(hive_arg: str | None) -> Path:
@@ -5114,44 +5126,84 @@ def _tmux_restyle() -> None:
                         'HIVE_COLOR_256', color['c256']])
 
 
-def _tmux_start(hive: Path, color: dict, new_window: bool) -> None:
-    """Start a tmux session for the hive, or add a window to the current one."""
+def _refuse_new_window(name: str, current: str | None,
+                       state: str, owner: Path | None) -> None:
+    """Say why `--new-window` opened nothing, in tmux's status line too.
+
+    The backtick+c binding runs `--new-window` from `run-shell`, which shows
+    a failing command only as `returned 1`, so the reason goes to
+    `tmux display-message` as well as to stderr.
+    """
+    if current is None:
+        why = 'it is not running inside a tmux session'
+    elif state == 'error':
+        why = f'could not read the HIVE_ROOT of session {current}'
+    elif state == 'unset':
+        why = f'session {current} has no HIVE_ROOT'
+    else:
+        why = f'session {current} belongs to hive {owner}'
+    message = f'hive {name}: no new window: {why}.'
+    print(f'{CROSS()} {message}', file=sys.stderr)
+    if os.environ.get('TMUX'):
+        # display-message expands formats: keep a literal '#' literal.
+        subprocess.run(['tmux', 'display-message', message.replace('#', '##')],
+                       capture_output=True)
+
+
+def _tmux_start(hive: Path, color: dict, new_window: bool) -> bool:
+    """Start a tmux session for the hive, or add a window to the current one.
+
+    The current session is the hive's when its HIVE_ROOT is this hive,
+    whatever it is called. `new_window` only ever adds a window to such a
+    session: anywhere else it says why and returns False, without making a
+    session; it also returns False when tmux could not open the window.
+    Starting a session ends by attaching to it, which replaces this process;
+    every other path returns True.
+    """
     name = _short_name(hive)
-    sessions = _tmux_sessions()
-    workspaces = _discover_workspaces(hive)
+    root = hive.resolve()
 
     def _env(ws: Path | None) -> list[str]:
         number = _workspace_number(ws.name) if ws is not None else None
         return _tmux_env_args(hive, name, color, number)
 
     current = _current_session()
-    if current and _is_hive_session(name, current):
-        # Already inside a session for this hive.
-        if new_window:
-            used = _used_workspaces(current, workspaces)
-            for ws in workspaces:
-                if ws not in used:
-                    subprocess.run(['tmux', 'new-window', '-t', current,
-                                    '-c', str(ws), *_env(ws)])
-                    return
-            # Every workspace already has a window — open one in the hive root.
-            subprocess.run(['tmux', 'new-window', '-t', current,
-                            '-c', str(hive), *_env(None)])
-            return
+    state, owner = (_tmux_session_hive_root(current) if current is not None
+                    else ('unset', None))
+    in_hive = state == 'set' and owner == root
+
+    if new_window:
+        if not in_hive:
+            _refuse_new_window(name, current, state, owner)
+            return False
+        # Exact target: a session renamed to `1` would otherwise be read
+        # as window index 1.
+        target = f'={current}:'
+        workspaces = _discover_workspaces(hive)
+        used = _used_workspaces(current, workspaces)
+        # Every workspace already windowed: open one in the hive root.
+        ws = next((w for w in workspaces if w not in used), None)
+        opened = subprocess.run(['tmux', 'new-window', '-t', target,
+                                 '-c', str(ws or hive), *_env(ws)])
+        return opened.returncode == 0
+
+    if in_hive:
         print(f'Already in {name} session: {current}')
         print('Use backtick+c for a new window, or detach first.')
-        return
+        return True
 
+    sessions = _tmux_sessions()
+    workspaces = _discover_workspaces(hive)
     config_path = _write_tmux_config(hive, color)
     session_name = f'{name}-{_next_session_num(name, sessions)}'
     first_ws = workspaces[0] if workspaces else None
     start_dir = str(first_ws) if first_ws else str(hive)
 
-    if _group_exists(name, sessions):
+    members = _sessions_of_hive(root, sessions)
+    if members:
         # Join the existing group — windows are shared, so don't recreate them.
-        target = _hive_sessions(name, sessions)[0]
-        subprocess.run(
-            ['tmux', 'new-session', '-d', '-t', target, '-s', session_name])
+        subprocess.run(['tmux', 'new-session', '-d', '-t', f'={members[0]}',
+                        '-s', session_name])
     else:
         subprocess.run(['tmux', 'new-session', '-d', '-s', session_name,
                         '-c', start_dir, *_env(first_ws)])
@@ -5210,23 +5262,17 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
     and every process in them, running in the sessions that remain, and
     the next `hive tmux` joins the group again and shows them all.
 
-    A session qualifies only when its name is exactly `<hive>-<N>` and its
-    HIVE_ROOT is this hive. One with another hive's HIVE_ROOT, or with
-    none (hive always sets it, so such a session was made some other way),
-    is left alone, so nothing but this hive's sessions is ever touched.
-    Returns False when tmux could not be read, a session could not be
-    checked or killed, the hive's name cannot be matched, or confirmation
-    was needed and could not be asked for.
+    A session qualifies when its HIVE_ROOT is this hive, whatever it is
+    called: renaming a session keeps its HIVE_ROOT. One with another
+    hive's HIVE_ROOT, or with none (hive always sets it, so such a session
+    was made some other way), is left alone, so nothing but this hive's
+    sessions is ever touched; one named like this hive's (`<hive>-<N>`)
+    is named in the output. Returns False when tmux could not be read, a
+    session could not be checked or killed, or confirmation was needed and
+    could not be asked for.
     """
     name = _short_name(hive)
     root = hive.resolve()
-    if '.' in name or ':' in name:
-        # tmux rewrites both to '_' in session names, so `a.b-0` runs as
-        # `a_b-0`: matching would only ever find nothing.
-        print(f"{CROSS()} Cannot match hive {name}'s sessions: tmux "
-              f"rewrites '.' and ':' in session names to '_'.",
-              file=sys.stderr)
-        return False
     r = subprocess.run(
         ['tmux', 'list-sessions', '-F', '#{session_name}\t#{session_attached}'],
         capture_output=True, text=True)
@@ -5244,18 +5290,20 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
 
     targets: list[str] = []
     unreadable: list[str] = []
-    for session in _hive_sessions(name, list(attached)):
+    for session in attached:
         state, owner = _tmux_session_hive_root(session)
         if state == 'error':
             unreadable.append(session)
+        elif state == 'set' and owner == root:
+            targets.append(session)
+        elif not _is_hive_session(name, session):
+            continue  # not named like this hive's: no need to explain
         elif state == 'unset':
             print(f'Leaving {session} alone: it has no HIVE_ROOT, so hive '
                   f'did not make it.')
-        elif owner != root:
+        else:
             print(f'Leaving {session} alone: its HIVE_ROOT is {owner}, '
                   f'not {root}.')
-        else:
-            targets.append(session)
     for session in unreadable:
         print(f'{CROSS()} Leaving {session} alone: could not read its '
               f'HIVE_ROOT.', file=sys.stderr)
