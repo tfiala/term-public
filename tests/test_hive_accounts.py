@@ -26,6 +26,7 @@ import hive  # noqa: E402
 # A login is a `logged-in` file in the home the CLI was pointed at. Anything
 # that is not a login/logout/status command is a session: it reports itself.
 # FAKE_WHO at a login is the account that claude's status then names there.
+# A status command leaves a `status-asked` file in its home.
 FAKE_CLI = r'''#!{python}
 import json, os, sys
 from pathlib import Path
@@ -37,6 +38,7 @@ status = {{'claude': ['auth', 'status'], 'codex': ['login', 'status']}}[name]
 login = {{'claude': ['auth', 'login'], 'codex': ['login']}}[name]
 logout = {{'claude': ['auth', 'logout'], 'codex': ['logout']}}[name]
 if args == status:
+    (home / 'status-asked').touch()
     if os.environ.get('FAKE_STATUS'):
         print(os.environ['FAKE_STATUS'])
         sys.exit(int(os.environ.get('FAKE_STATUS_EXIT', '0')))
@@ -895,19 +897,46 @@ class TestAccounts:
         assert r.returncode == 1 and r.stdout == ''
         assert f'No repo group named {unknown!r}' in r.stderr
         assert 'Groups: Forge (home), GitHub, Other' in r.stderr
+        assert 'names no repo_groups' not in r.stderr
 
-    def test_group_without_repos_says_so(self, world):
+    def test_group_option_is_checked_before_any_cli_is_asked(self, world):
+        self.one_repo_per_group(world)
+        world.ok('apiary', 'login', 'claude')
+        asked = world.account_home('acme/infra', 'claude') / 'status-asked'
+        asked.unlink()   # login asked, to confirm itself
+        world.refused('apiary', 'accounts', '--group', 'gitlab')
+        assert not asked.exists()
+        world.ok('apiary', 'accounts', '--group', 'github')
+        assert asked.exists()
+
+    def test_repeated_group_options_add_up(self, world):
+        self.one_repo_per_group(world)
+        out = rows(world.ok('apiary', 'accounts', '--group', 'github',
+                            '--group=other,forge'))
+        assert [r for r in out if '━━' in r] == [
+            '━━ Forge (home) ━━', '━━ GitHub ━━', '━━ Other ━━']
+        assert "No repo group named 'gitlab'" in world.refused(
+            'apiary', 'accounts', '--group', 'gitlab', '--group', 'github')
+
+    def test_picked_groups_without_repos(self, world):
         world.write({**world.data(), 'repo_groups': FORGES})
         world.clone('solo', 'https://github.com/me/solo')
-        assert world.ok('apiary', 'accounts', '--group', 'forge') == (
-            'No repos in Forge (home)\n')
+        world.clone('acme/infra', 'https://github.com/acme/infra')
+        world.clone('globex/infra', 'https://github.com/globex/infra')
+        # Said only when nothing is left to show.
+        assert world.ok('apiary', 'accounts', '--group', 'forge,other') == (
+            'No repos in Forge (home), Other\n')
+        assert world.ok('apiary', 'accounts', '--group', 'forge,github') == (
+            world.ok('apiary', 'accounts', '--group', 'github'))
+        assert 'No repos' not in world.ok('apiary', 'accounts')
 
     def test_group_option_without_configured_groups(self, world):
         world.clone('solo', 'https://github.com/me/solo')
         assert world.ok('apiary', 'accounts', '--group', 'other') == world.ok(
             'apiary', 'accounts')
-        assert 'Groups: Other' in world.refused(
-            'apiary', 'accounts', '--group', 'github')
+        err = world.refused('apiary', 'accounts', '--group', 'github')
+        assert 'Groups: Other' in err
+        assert '~/.config/hive/apiary.json names no repo_groups' in err
 
     def test_prefix_matches_only_the_start_of_an_origin(self, world):
         world.write({**world.data(), 'repo_groups': [
@@ -1065,7 +1094,7 @@ class TestAccounts:
             'solo']
         # A group reads the same when it is the only one shown.
         alone = world.ok('apiary', 'accounts', '--group', 'github')
-        assert alone.strip() == apart.split('\n\n')[1].strip()
+        assert alone == apart.split('\n\n')[1] + '\n'
 
     def test_claude_login_without_an_email_has_no_name(self, world):
         for hive in ('acme/infra', 'solo'):
