@@ -642,6 +642,16 @@ it. Entries with one label are one group, which is how a forge cloned over both
 so is a hive with no repo. With no `repo_groups` at all there are no group
 headings.
 
+`--group` shows only the groups it names, separated by commas or by repeating
+the option. A name is a group's label or the start of it, in any case, and
+`other` is one too. A name that picks no group is refused, with the groups
+there are:
+
+```bash
+hive apiary accounts --group github         # GitHub and nothing else
+hive apiary accounts --group forgejo,other  # these two, in the config's order
+```
+
 `hive claude` and `hive codex` pass every argument on untouched and keep the
 current directory. They use the account of the apiary hive that contains it,
 so a `.local/` clone counts as part of its hive. Without an account they stop and

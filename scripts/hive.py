@@ -18,6 +18,7 @@ Subcommands:
     pull       Pull all repos in .local/
   apiary       Manage the apiary (list/add/remove hives)
     accounts   Show the claude and codex accounts, and the repos on each
+               [--group NAME[,NAME...]]
     login      Log a hive in to its own claude or codex account
     use        Use another hive's claude or codex account
     logout     Drop a hive's claude or codex account
@@ -59,6 +60,7 @@ Examples:
   hive.py apiary list
   hive.py apiary add ~/src/flow
   hive.py apiary remove ~/src/flow
+  hive.py apiary accounts --group github
   hive.py apiary login claude
   hive.py apiary use codex flow
   hive.py claude --resume
@@ -2601,6 +2603,29 @@ def _repo_group(url: str, groups: list[tuple[str, str]]) -> str:
                 _OTHER_REPO_GROUP)
 
 
+def _select_repo_groups(spec: str, labels: list[str]) -> list[str]:
+    """The labels that ``--group``'s comma-separated names pick, in the order
+    of ``labels``. Exits on a name that picks none, before any CLI is asked.
+
+    A name is a label or the start of one, in any case. One that is a whole
+    label picks only it, so `git` can pick `Git` beside `GitHub`.
+    """
+    picked: set[str] = set()
+    for name in (part.strip() for part in spec.split(',')):
+        wanted = name.casefold()
+        found = [label for label in labels if label.casefold() == wanted] or [
+            label for label in labels
+            if wanted and label.casefold().startswith(wanted)]
+        if not found:
+            _account_error(
+                f'No repo group named {name!r}',
+                f'Groups: {", ".join(labels)}',
+                *([f'{_display_path(_APIARY_CONFIG)} names no repo_groups']
+                  if labels == [_OTHER_REPO_GROUP] else []))
+        picked.update(found)
+    return [label for label in labels if label in picked]
+
+
 def _repo_name(url: str) -> str:
     """A repo's own name: the last part of its origin URL, or '' if none.
 
@@ -2630,7 +2655,7 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
     """Show each agent CLI's accounts and the repos on each, asking each CLI.
 
     Repos are listed under the configured group of their forge, then the CLI,
-    then the account.
+    then the account. ``--group`` shows only the groups it names.
     """
     hives = _load_apiary()
     if not hives:
@@ -2641,6 +2666,10 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
         by_path.setdefault(hive.resolve(), hive)
     accounts = _load_accounts()
     groups = _load_repo_groups()
+    order = list(dict.fromkeys(
+        [label for label, _ in groups] + [_OTHER_REPO_GROUP]))
+    if args.group is not None:
+        order = _select_repo_groups(','.join(args.group), order)
 
     spinner = _Spinner()
     spinner.start('Checking accounts...')
@@ -2694,9 +2723,11 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
 
     # Whatever reads the same as another is followed by its hive's path: a
     # repo among those on its account, a login among all of its CLI's, since
-    # one heading under two groups reads as one account.
+    # one heading under two groups reads as one account. That holds for the
+    # groups --group leaves out too, so a group reads the same shown alone.
     marks = {True: CHECK(), False: CROSS(), None: '?'}
-    order = dict.fromkeys([label for label, _ in groups] + [_OTHER_REPO_GROUP])
+    if not any(label in listing for label in order):
+        print(f'No repos in {", ".join(order)}')
     for index, label in enumerate(g for g in order if g in listing):
         if groups:
             print(('\n' if index else '') + f'━━ {label} ━━')
@@ -5791,9 +5822,15 @@ def main():
     apiary_add.add_argument('path', nargs='?', help='Path to add (default: cwd)')
     apiary_rm = apiary_sub.add_parser('remove', help='Remove a hive from the apiary')
     apiary_rm.add_argument('path', nargs='?', help='Path to remove (default: cwd)')
-    apiary_sub.add_parser(
+    apiary_accounts = apiary_sub.add_parser(
         'accounts',
         help='Show the claude and codex accounts, and the repos on each')
+    apiary_accounts.add_argument(
+        '--group', metavar='NAME[,NAME...]', action='append',
+        help="Show only these repo groups. A NAME is a group's label or the "
+             'start of it, in any case, such as github for GitHub, or other '
+             'for the repos in no group. A NAME that picks no group is '
+             'refused. Repeat the option to add more.')
     apiary_login = apiary_sub.add_parser(
         'login', help='Log a hive in to its own claude or codex account',
         usage='%(prog)s [-h] [--hive HIVE] {claude,codex} [-- LOGIN_ARG ...]',
