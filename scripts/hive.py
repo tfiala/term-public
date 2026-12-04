@@ -2582,11 +2582,16 @@ def _load_repo_groups() -> list[tuple[str, str]]:
     raw = (_read_apiary_data() or {}).get('repo_groups', [])
     try:
         groups = [(group['label'], group['url_prefix']) for group in raw]
-    except (TypeError, KeyError):
-        _invalid_apiary_config()
-    if not all(isinstance(value, str) and value
-               for group in groups for value in group):
-        _invalid_apiary_config()
+        valid = isinstance(raw, list) and all(
+            value.strip() for group in groups for value in group)
+    except (TypeError, KeyError, AttributeError):
+        valid = False
+    if not valid:
+        # The one key nothing writes for you, so say which one it is.
+        _account_error(
+            f'Invalid apiary config: {_APIARY_CONFIG}',
+            'repo_groups must be a list of '
+            '{"label": "...", "url_prefix": "..."}')
     return groups
 
 
@@ -2597,8 +2602,13 @@ def _repo_group(url: str, groups: list[tuple[str, str]]) -> str:
 
 
 def _repo_name(url: str) -> str:
-    """A repo's own name: the last part of its origin URL."""
-    return re.split('[/:]', url)[-1] or url
+    """A repo's own name: the last part of its origin URL, or '' if none.
+
+    Never the URL itself or its user part, which may carry a password.
+    """
+    without_user = re.sub(r'^(\w+://)?[^/@]*@', '', url)
+    parts = [part for part in re.split('[/:]', without_user) if part]
+    return parts[-1] if parts else ''
 
 
 def _hive_repo_urls(hive: Path) -> list[str]:
@@ -2667,19 +2677,24 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
         return _AccountHeading(_UNNAMED_LOGIN, detail, shown(owner), state)
 
     # Group label, then CLI, then account: the (repo name, hive) pairs on it.
-    # A hive without a repo is listed by its own path.
+    # A hive without a repo, or with one that has no name, is listed by its
+    # own path.
     listing: dict[str, dict[str, dict[_AccountHeading, set]]] = {}
+    of_cli: dict[str, set[_AccountHeading]] = {}   # across every group
     for hive in by_path:
         found = urls[hive].result()
-        repos = ([(_repo_group(url, groups), _repo_name(url)) for url in found]
-                 or [(_OTHER_REPO_GROUP, shown(hive))])
+        repos = ([(_repo_group(url, groups), _repo_name(url) or shown(hive))
+                  for url in found] or [(_OTHER_REPO_GROUP, shown(hive))])
         for name in _AGENT_CLIS:
             account = heading(hive, name)
+            of_cli.setdefault(name, set()).add(account)
             for label, repo in repos:
                 (listing.setdefault(label, {}).setdefault(name, {})
                  .setdefault(account, set()).add((repo, shown(hive))))
 
-    # Whatever reads the same as its neighbor is followed by its hive's path.
+    # Whatever reads the same as another is followed by its hive's path: a
+    # repo among those on its account, a login among all of its CLI's, since
+    # one heading under two groups reads as one account.
     marks = {True: CHECK(), False: CROSS(), None: '?'}
     order = dict.fromkeys([label for label, _ in groups] + [_OTHER_REPO_GROUP])
     for index, label in enumerate(g for g in order if g in listing):
@@ -2687,7 +2702,7 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
             print(('\n' if index else '') + f'━━ {label} ━━')
         for name, by_account in listing[label].items():
             print(f'  {name}')
-            texts = [account.text for account in by_account]
+            texts = [account.text for account in of_cli[name]]
             for account in sorted(by_account, key=lambda a: (
                     a.rank, a.text.lower(), a.holder)):
                 unset = account.rank == _NO_ACCOUNT

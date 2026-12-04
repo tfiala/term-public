@@ -639,7 +639,8 @@ it but without `.git` or a user name in an `https` URL:
 Groups are shown in this order, and a repo goes to the first one that matches
 it. Entries with one label are one group, which is how a forge cloned over both
 `https` and `ssh` stays together. Repos that match none are under `Other`, and
-with no `repo_groups` at all there are no group headings.
+so is a hive with no repo. With no `repo_groups` at all there are no group
+headings.
 
 `hive claude` and `hive codex` pass every argument on untouched and keep the
 current directory. They use the account of the apiary hive that contains it,

@@ -731,10 +731,16 @@ class TestApiaryConfig:
         [{'label': 'GitHub', 'url_prefix': 1}],
         [{'label': '', 'url_prefix': 'https://github.com/'}],
         [{'label': 'GitHub', 'url_prefix': ''}],
+        [{'label': 'GitHub', 'url_prefix': ' '}],
+        [{'label': 'GitHub', 'prefix': 'https://github.com/'}],
+        '',
+        {},
     ])
     def test_malformed_repo_groups_are_refused(self, world, groups):
         world.write({**world.data(), 'repo_groups': groups})
-        assert 'Invalid apiary config' in world.refused('apiary', 'accounts')
+        err = world.refused('apiary', 'accounts')
+        assert 'Invalid apiary config' in err
+        assert 'repo_groups must be a list of {"label": ' in err
 
     def test_malformed_repo_groups_do_not_stop_a_launch(self, world):
         world.ok('apiary', 'login', 'claude')
@@ -828,6 +834,52 @@ class TestAccounts:
         assert [r for r in out if '━━' in r] == [
             '━━ Acme ━━', '━━ GitHub ━━', '━━ Other ━━']
 
+    def test_prefix_matches_only_the_start_of_an_origin(self, world):
+        world.write({**world.data(), 'repo_groups': [
+            {'label': 'Middle', 'url_prefix': 'github.com/'}, *FORGES]})
+        world.clone('solo', 'https://github.com/me/solo')
+        out = rows(world.ok('apiary', 'accounts'))
+        assert [r for r in out if '━━' in r] == ['━━ GitHub ━━', '━━ Other ━━']
+
+    def test_one_label_is_one_group_over_https_and_ssh(self, world):
+        world.write({**world.data(), 'repo_groups': [
+            *FORGES,
+            {'label': 'Forge (home)',
+             'url_prefix': 'ssh://git@git.example.com:2222/'}]})
+        world.clone('acme/infra', 'https://git.example.com/acme/infra.git')
+        world.clone('solo', 'ssh://git@git.example.com:2222/me/solo.git')
+        out = world.ok('apiary', 'accounts')
+        assert [r for r in rows(out) if '━━' in r] == [
+            '━━ Forge (home) ━━', '━━ Other ━━']
+        assert below(out, '      none') == ['infra', 'solo']
+
+    @pytest.mark.parametrize('origin, name', [
+        ('https://github.com/me/app.git', 'app'),
+        ('https://amy@github.com/me/app.git/', 'app'),
+        ('git@github.com:me/app.git', 'app'),
+        ('git@github.com:app.git', 'app'),
+        ('ssh://git@git.example.com:2222/me/app.git', 'app'),
+        ('/srv/git/app/.git', 'app'),
+        ('ssh://git:a-password@git.example.com/me/app/.git', 'app'),
+        ('https://:a-password@github.com/me/app', 'app'),
+        # Nothing to name it by: its hive's path, and never the URL.
+        ('ssh://git:a-password@/', '~/src/solo'),
+        ('ssh://git:a-password@git.example.com', 'git.example.com'),
+    ])
+    def test_repo_is_named_by_the_end_of_its_origin(self, world, origin, name):
+        world.write({'hives': ['~/src/solo']})
+        world.clone('solo', origin)
+        out = world.ok('apiary', 'accounts')
+        assert below(out, '      none') == [name]
+        assert 'a-password' not in out
+
+    def test_clones_under_dot_local_are_not_the_hives_repos(self, world):
+        world.clone('solo', 'https://github.com/me/solo')
+        world.clone('solo', 'https://github.com/other/borrowed',
+                    name='repo-1/.local/borrowed')
+        out = world.ok('apiary', 'accounts')
+        assert 'borrowed' not in out and 'solo' in rows(out)
+
     def test_accounts_are_sorted_by_name_then_none(self, world):
         world.login_as('acme/infra', 'zed@example.com')
         world.login_as('solo', 'Amy@example.com')
@@ -835,6 +887,15 @@ class TestAccounts:
         claude = out[out.index('claude') + 1:out.index('codex')]
         assert [r for r in claude if not r.startswith('~')] == [
             '✓ Amy@example.com', '✓ zed@example.com', 'none']
+
+    def test_logins_without_a_name_come_after_the_accounts(self, world):
+        world.login_as('solo', 'zed@example.com')
+        world.ok('apiary', 'login', 'claude')
+        (world.account_home('acme/infra', 'claude') / 'logged-in').unlink()
+        out = rows(world.ok('apiary', 'accounts'))
+        claude = out[out.index('claude') + 1:out.index('codex')]
+        assert [r for r in claude if not r.startswith('~')] == [
+            '✓ zed@example.com', '✗ not logged in (~/src/acme/infra)', 'none']
 
     def test_repos_on_an_account_are_sorted_by_name(self, world):
         world.clone('acme/infra', 'https://github.com/acme/zebra')
@@ -910,6 +971,33 @@ class TestAccounts:
         assert below(out, '    ✓ logged in using chatgpt (~/src/solo)') == [
             '~/src/globex/infra', '~/src/solo']
 
+    def test_nor_are_they_when_their_repos_are_in_two_groups(self, world):
+        world.write({**world.data(), 'repo_groups': FORGES})
+        world.clone('acme/infra', 'https://git.example.com/acme/infra')
+        world.clone('solo', 'https://github.com/me/solo')
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        world.ok('apiary', 'use', 'codex', 'solo')
+        shared = world.ok('apiary', 'accounts')
+        assert below(shared, '    ✓ logged in using chatgpt') == ['infra']
+        # One heading under two groups is one login. Two logins say whose.
+        world.ok('apiary', 'logout', 'codex')
+        world.ok('apiary', 'login', 'codex')
+        apart = world.ok('apiary', 'accounts')
+        assert below(
+            apart, '    ✓ logged in using chatgpt (~/src/acme/infra)') == [
+                'infra']
+        assert below(apart, '    ✓ logged in using chatgpt (~/src/solo)') == [
+            'solo']
+
+    def test_claude_login_without_an_email_has_no_name(self, world):
+        for hive in ('acme/infra', 'solo'):
+            world.ok('apiary', 'login', 'claude', '--hive', hive,
+                     FAKE_WHO=json.dumps({'orgName': 'Acme'}))
+        out = world.ok('apiary', 'accounts')
+        assert below(out, '    ✓ Acme (~/src/acme/infra)') == [
+            '~/src/acme/infra']
+        assert below(out, '    ✓ Acme (~/src/solo)') == ['~/src/solo']
+
     def test_dead_login_names_the_hive_that_holds_it(self, world):
         world.ok('apiary', 'login', 'codex', '--hive', 'solo')
         world.ok('apiary', 'use', 'codex', 'solo')
@@ -941,8 +1029,10 @@ class TestAccounts:
         (world.home / '.claude' / 'settings.json').write_text(
             json.dumps(settings))
         out = world.ok('apiary', 'accounts')
-        assert '    ✗ ' in out and 'secret-value' not in out
-        assert 'env.ANTHROPIC_BASE_URL' in out or 'Cannot read' in out
+        (refused,) = [r for r in rows(out) if r.startswith('✗ ')]
+        assert 'env.ANTHROPIC_BASE_URL' in refused or 'Cannot read' in refused
+        assert refused.endswith(' (~/src/acme/infra)')   # where to fix it
+        assert 'secret-value' not in out
 
     @pytest.mark.parametrize('status, shown', [
         ('Logged in using ChatGPT', 'logged in using chatgpt'),
@@ -961,22 +1051,32 @@ class TestAccounts:
     def test_progress_shows_on_a_terminal_while_it_loads(self, world):
         world.ok('apiary', 'login', 'claude')
         terminal, stderr = pty.openpty()
+        shown = b''
         try:
-            r = subprocess.run(
+            child = subprocess.Popen(
                 [sys.executable, str(HIVE), 'apiary', 'accounts'],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=stderr, text=True, cwd=world.hives['solo'],
                 env={'HOME': str(world.home),
                      'PATH': f'{world.bin}:/usr/bin:/bin'})
-            assert select.select([terminal], [], [], 5)[0], 'nothing shown'
-            shown = os.read(terminal, 65536).decode()
+            # Read while it runs: a terminal nobody reads fills up, and the
+            # spinner then blocks in its write.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                exited = child.poll() is not None
+                while select.select([terminal], [], [], 0.05)[0]:
+                    shown += os.read(terminal, 65536)
+                if exited:
+                    break
+            child.kill()   # only a run that outlasted the deadline is alive
+            stdout = child.communicate()[0]
         finally:
             os.close(terminal)
             os.close(stderr)
-        assert r.returncode == 0
-        assert 'Checking accounts...' in shown
-        assert shown.endswith('\r\033[K')   # and it clears its own line
-        assert 'Checking' not in r.stdout
+        assert child.returncode == 0
+        assert 'Checking accounts...' in shown.decode()
+        assert shown.endswith(b'\r\033[K')   # and it clears its own line
+        assert 'Checking' not in stdout
 
     def test_no_progress_when_not_on_a_terminal(self, world):
         world.ok('apiary', 'login', 'claude')
