@@ -834,6 +834,81 @@ class TestAccounts:
         assert [r for r in out if '━━' in r] == [
             '━━ Acme ━━', '━━ GitHub ━━', '━━ Other ━━']
 
+    def one_repo_per_group(self, world) -> dict[str, str]:
+        """A repo in each of FORGES' groups and one in none: group to repo."""
+        world.write({**world.data(), 'repo_groups': FORGES})
+        world.clone('acme/infra', 'https://git.example.com/acme/forge-repo')
+        world.clone('globex/infra', 'https://github.com/globex/hub-repo')
+        world.clone('solo', 'https://elsewhere.example.com/me/other-repo')
+        return {'Forge (home)': 'forge-repo', 'GitHub': 'hub-repo',
+                'Other': 'other-repo'}
+
+    @pytest.mark.parametrize('names, shown', [
+        ('github', ['GitHub']),
+        ('GITHUB', ['GitHub']),
+        ('Forge (home)', ['Forge (home)']),
+        ('forge', ['Forge (home)']),
+        ('other', ['Other']),
+        # Several, shown in the config's order whatever order they are named.
+        ('github,forge', ['Forge (home)', 'GitHub']),
+        ('other, github', ['GitHub', 'Other']),
+        ('g,github', ['GitHub']),
+    ])
+    def test_group_option_shows_only_the_groups_it_names(
+            self, world, names, shown):
+        repos = self.one_repo_per_group(world)
+        out = rows(world.ok('apiary', 'accounts', '--group', names))
+        assert [r for r in out if '━━' in r] == [f'━━ {g} ━━' for g in shown]
+        assert {r for r in out if r in repos.values()} == {
+            repos[g] for g in shown}
+
+    def test_group_option_takes_an_equals_sign(self, world):
+        self.one_repo_per_group(world)
+        out = rows(world.ok('apiary', 'accounts', '--group=github'))
+        assert [r for r in out if '━━' in r] == ['━━ GitHub ━━']
+
+    def test_whole_label_is_picked_before_a_longer_one(self, world):
+        world.write({**world.data(), 'repo_groups': [
+            {'label': 'Git', 'url_prefix': 'https://git.example.com/'},
+            {'label': 'GitHub', 'url_prefix': 'https://github.com/'}]})
+        world.clone('acme/infra', 'https://git.example.com/acme/infra')
+        world.clone('solo', 'https://github.com/me/solo')
+
+        def headings(names: str) -> list[str]:
+            out = rows(world.ok('apiary', 'accounts', '--group', names))
+            return [r for r in out if '━━' in r]
+
+        assert headings('git') == ['━━ Git ━━']
+        assert headings('gi') == ['━━ Git ━━', '━━ GitHub ━━']
+
+    @pytest.mark.parametrize('names, unknown', [
+        ('gitlab', 'gitlab'),
+        ('hub', 'hub'),            # the start of a label, not any part of it
+        ('github,gitlab', 'gitlab'),
+        ('github,', ''),
+        ('', ''),
+    ])
+    def test_group_option_refuses_a_name_that_picks_no_group(
+            self, world, names, unknown):
+        self.one_repo_per_group(world)
+        r = world.run('apiary', 'accounts', '--group', names)
+        assert r.returncode == 1 and r.stdout == ''
+        assert f'No repo group named {unknown!r}' in r.stderr
+        assert 'Groups: Forge (home), GitHub, Other' in r.stderr
+
+    def test_group_without_repos_says_so(self, world):
+        world.write({**world.data(), 'repo_groups': FORGES})
+        world.clone('solo', 'https://github.com/me/solo')
+        assert world.ok('apiary', 'accounts', '--group', 'forge') == (
+            'No repos in Forge (home)\n')
+
+    def test_group_option_without_configured_groups(self, world):
+        world.clone('solo', 'https://github.com/me/solo')
+        assert world.ok('apiary', 'accounts', '--group', 'other') == world.ok(
+            'apiary', 'accounts')
+        assert 'Groups: Other' in world.refused(
+            'apiary', 'accounts', '--group', 'github')
+
     def test_prefix_matches_only_the_start_of_an_origin(self, world):
         world.write({**world.data(), 'repo_groups': [
             {'label': 'Middle', 'url_prefix': 'github.com/'}, *FORGES]})
@@ -988,6 +1063,9 @@ class TestAccounts:
                 'infra']
         assert below(apart, '    ✓ logged in using chatgpt (~/src/solo)') == [
             'solo']
+        # A group reads the same when it is the only one shown.
+        alone = world.ok('apiary', 'accounts', '--group', 'github')
+        assert alone.strip() == apart.split('\n\n')[1].strip()
 
     def test_claude_login_without_an_email_has_no_name(self, world):
         for hive in ('acme/infra', 'solo'):
