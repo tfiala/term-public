@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import pty
+import select
 import signal
 import stat
 import subprocess
@@ -23,6 +25,7 @@ import hive  # noqa: E402
 
 # A login is a `logged-in` file in the home the CLI was pointed at. Anything
 # that is not a login/logout/status command is a session: it reports itself.
+# FAKE_WHO at a login is the account that claude's status then names there.
 FAKE_CLI = r'''#!{python}
 import json, os, sys
 from pathlib import Path
@@ -38,8 +41,11 @@ if args == status:
         print(os.environ['FAKE_STATUS'])
         sys.exit(int(os.environ.get('FAKE_STATUS_EXIT', '0')))
     if name == 'claude':
-        print(json.dumps({{'loggedIn': mark.exists(), 'authMethod': 'claude.ai',
-                          'email': 'owner@example.com', 'orgName': 'Acme'}}))
+        who = {{'email': 'owner@example.com', 'orgName': 'Acme'}}
+        if (home / 'who').exists():
+            who = json.loads((home / 'who').read_text())
+        print(json.dumps({{'loggedIn': mark.exists(),
+                          'authMethod': 'claude.ai', **who}}))
     elif mark.exists():
         print('Logged in using ChatGPT', file=sys.stderr)
     else:
@@ -62,6 +68,8 @@ if args[:len(login)] == login:
         sys.exit(3)
     if os.environ.get('FAKE_LOGIN') != 'abandon':
         mark.write_text(sys.stdin.read())
+    if os.environ.get('FAKE_WHO'):
+        (home / 'who').write_text(os.environ['FAKE_WHO'])
     sys.exit(0)
 print(json.dumps({{'cli': name, 'args': args, 'home': str(home),
                   'cwd': os.getcwd(), 'env': sorted(os.environ)}}))
@@ -125,6 +133,20 @@ class World:
     def account_home(self, rel: str, cli: str) -> Path:
         entry = self.accounts()[f'~/src/{rel}'][cli]
         return Path(entry['home'].replace('~', str(self.home), 1))
+
+    def clone(self, rel: str, url: str, name: str = 'repo-1') -> None:
+        """Make a member repo of a hive, with ``url`` as its origin."""
+        repo = self.hives[rel] / name
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config',
+                        'remote.origin.url', url], check=True)
+
+    def login_as(self, rel: str, email: str, org: str | None = None) -> None:
+        """Log a hive in to claude as ``email``: its personal account, or its
+        account in ``org``."""
+        who = {'email': email, 'orgName': org or f"{email}'s Organization"}
+        self.ok('apiary', 'login', 'claude', '--hive', rel,
+                FAKE_WHO=json.dumps(who))
 
 
 @pytest.fixture
@@ -699,33 +721,215 @@ class TestApiaryConfig:
         world.write([])
         assert 'Invalid apiary config' in world.refused('apiary', 'list')
 
+    @pytest.mark.parametrize('groups', [
+        None,
+        'GitHub',
+        {'GitHub': 'https://github.com/'},
+        [['GitHub', 'https://github.com/']],
+        [{'label': 'GitHub'}],
+        [{'url_prefix': 'https://github.com/'}],
+        [{'label': 'GitHub', 'url_prefix': 1}],
+        [{'label': '', 'url_prefix': 'https://github.com/'}],
+        [{'label': 'GitHub', 'url_prefix': ''}],
+    ])
+    def test_malformed_repo_groups_are_refused(self, world, groups):
+        world.write({**world.data(), 'repo_groups': groups})
+        assert 'Invalid apiary config' in world.refused('apiary', 'accounts')
+
+    def test_malformed_repo_groups_do_not_stop_a_launch(self, world):
+        world.ok('apiary', 'login', 'claude')
+        world.write({**world.data(), 'repo_groups': 'GitHub'})
+        assert world.session('claude')['cli'] == 'claude'
+
+
+FORGES = [
+    {'label': 'Forge (home)', 'url_prefix': 'https://git.example.com/'},
+    {'label': 'GitHub', 'url_prefix': 'https://github.com/'},
+    {'label': 'GitHub', 'url_prefix': 'git@github.com:'},
+]
+
+
+def rows(out: str) -> list[str]:
+    """The listing's lines, without their indentation."""
+    return [line.strip() for line in out.splitlines()]
+
+
+def below(out: str, heading: str) -> list[str]:
+    """The repos listed under an account heading: the indented lines after it."""
+    lines = out.splitlines()
+    repos = []
+    for line in lines[lines.index(heading) + 1:]:
+        if not line.startswith(' ' * 8):
+            break
+        repos.append(line.strip())
+    return repos
+
 
 class TestAccounts:
-    def test_lists_every_hive(self, world):
+    def test_lists_repos_by_group_then_cli_then_account(self, world):
+        world.write({**world.data(), 'repo_groups': FORGES})
+        world.clone('acme/infra', 'https://git.example.com/acme/infra.git')
+        world.clone('globex/infra', 'https://github.com/globex/infra')
+        world.clone('solo', 'git@github.com:me/solo.git')
         world.ok('apiary', 'login', 'claude', '--hive', 'solo')
         world.ok('apiary', 'use', 'claude', 'solo')
-        lines = world.ok('apiary', 'accounts').splitlines()
-        assert [' '.join(line.split()) for line in lines] == [
-            '~/src/acme/infra', '✓ claude uses ~/src/solo: owner@example.com, Acme', 'codex none',
-            '~/src/globex/infra', 'claude none', 'codex none',
-            '~/src/solo', '✓ claude owner@example.com, Acme', 'codex none']
+        assert world.ok('apiary', 'accounts').splitlines() == [
+            '━━ Forge (home) ━━',
+            '  claude',
+            '    ✓ owner@example.com, Acme',
+            '        infra',
+            '  codex',
+            '      none',
+            '        infra',
+            '',
+            '━━ GitHub ━━',
+            '  claude',
+            '    ✓ owner@example.com, Acme',
+            '        solo',
+            '      none',
+            '        infra',
+            '  codex',
+            '      none',
+            '        infra',
+            '        solo',
+        ]
 
-    def test_dead_login(self, world):
+    def test_without_groups_there_is_no_group_heading(self, world):
+        world.clone('solo', 'https://github.com/me/solo')
+        assert world.ok('apiary', 'accounts').splitlines() == [
+            '  claude',
+            '      none',
+            '        solo',
+            '        ~/src/acme/infra',
+            '        ~/src/globex/infra',
+            '  codex',
+            '      none',
+            '        solo',
+            '        ~/src/acme/infra',
+            '        ~/src/globex/infra',
+        ]
+
+    def test_repo_no_group_matches_is_under_other(self, world):
+        world.write({**world.data(), 'repo_groups': FORGES})
+        world.clone('acme/infra', 'https://github.com/acme/infra')
+        world.clone('solo', 'https://elsewhere.example.com/me/solo')
+        out = rows(world.ok('apiary', 'accounts'))
+        assert [r for r in out if '━━' in r] == ['━━ GitHub ━━', '━━ Other ━━']
+        assert out.index('solo') > out.index('━━ Other ━━')
+        assert out.index('~/src/globex/infra') > out.index('━━ Other ━━')
+
+    def test_first_matching_group_wins(self, world):
+        world.write({**world.data(), 'repo_groups': [
+            {'label': 'Acme', 'url_prefix': 'https://github.com/acme/'},
+            *FORGES]})
+        world.clone('acme/infra', 'https://github.com/acme/infra')
+        world.clone('globex/infra', 'https://github.com/globex/infra')
+        out = rows(world.ok('apiary', 'accounts'))
+        assert [r for r in out if '━━' in r] == [
+            '━━ Acme ━━', '━━ GitHub ━━', '━━ Other ━━']
+
+    def test_accounts_are_sorted_by_name_then_none(self, world):
+        world.login_as('acme/infra', 'zed@example.com')
+        world.login_as('solo', 'Amy@example.com')
+        out = rows(world.ok('apiary', 'accounts'))
+        claude = out[out.index('claude') + 1:out.index('codex')]
+        assert [r for r in claude if not r.startswith('~')] == [
+            '✓ Amy@example.com', '✓ zed@example.com', 'none']
+
+    def test_repos_on_an_account_are_sorted_by_name(self, world):
+        world.clone('acme/infra', 'https://github.com/acme/zebra')
+        world.clone('globex/infra', 'https://github.com/globex/Mango')
+        world.clone('solo', 'https://github.com/me/apple')
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        for hive in ('acme/infra', 'globex/infra'):
+            world.ok('apiary', 'use', 'claude', 'solo', '--hive', hive)
+        out = world.ok('apiary', 'accounts')
+        assert below(out, '    ✓ owner@example.com, Acme') == [
+            'apple', 'Mango', 'zebra']
+
+    def test_same_name_in_one_list_is_told_apart_by_hive(self, world):
+        world.clone('acme/infra', 'https://github.com/acme/infra')
+        world.clone('globex/infra', 'https://github.com/globex/infra')
+        world.clone('solo', 'https://github.com/me/solo')
+        world.ok('apiary', 'login', 'claude')
+        out = world.ok('apiary', 'accounts')
+        # Not under claude, where one has an account and the other has none.
+        assert below(out, '    ✓ owner@example.com, Acme') == ['infra']
+        assert below(out, '      none') == ['infra', 'solo']
+        codex = out[out.index('  codex\n'):]
+        assert below(codex, '      none') == [
+            'infra (~/src/acme/infra)', 'infra (~/src/globex/infra)', 'solo']
+
+    def test_hive_with_two_repos_lists_both(self, world):
+        world.clone('solo', 'https://github.com/me/app')
+        world.clone('solo', 'https://github.com/me/cms.git', name='cms-1')
+        world.clone('solo', 'https://github.com/me/cms', name='cms-2')
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        out = world.ok('apiary', 'accounts')
+        assert below(out, '    ✓ owner@example.com, Acme') == ['app', 'cms']
+
+    def test_hive_listed_twice_is_listed_once(self, world):
+        (world.home / 'alias').symlink_to(world.hives['solo'])
+        world.write({'hives': ['~/src/solo', '~/alias']})
+        assert rows(world.ok('apiary', 'accounts')) == [
+            'claude', 'none', '~/src/solo', 'codex', 'none', '~/src/solo']
+
+    def test_missing_hive_directory_is_still_listed(self, world):
+        world.write({'hives': ['~/src/solo', '~/src/gone']})
+        assert '~/src/gone' in rows(world.ok('apiary', 'accounts'))
+
+    def test_one_account_logged_in_twice_is_one_account(self, world):
+        world.login_as('acme/infra', 'amy@example.com')
+        world.login_as('solo', 'amy@example.com')
+        out = world.ok('apiary', 'accounts')
+        assert below(out, '    ✓ amy@example.com') == [
+            '~/src/acme/infra', '~/src/solo']
+
+    def test_organization_is_part_of_the_account(self, world):
+        world.login_as('acme/infra', 'amy@example.com')
+        world.login_as('solo', 'amy@example.com', org='Acme')
+        out = world.ok('apiary', 'accounts')
+        assert below(out, '    ✓ amy@example.com') == ['~/src/acme/infra']
+        assert below(out, '    ✓ amy@example.com, Acme') == ['~/src/solo']
+
+    def test_login_without_a_name_is_headed_by_its_status(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        world.ok('apiary', 'use', 'codex', 'solo')
+        out = world.ok('apiary', 'accounts')
+        assert below(out, '    ✓ logged in using chatgpt') == [
+            '~/src/acme/infra', '~/src/solo']
+
+    def test_logins_without_a_name_are_not_one_account(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
         world.ok('apiary', 'login', 'codex')
-        (world.account_home('acme/infra', 'codex') / 'logged-in').unlink()
-        assert '✗ codex   not logged in' in world.ok('apiary', 'accounts')
+        world.ok('apiary', 'use', 'codex', 'solo', '--hive', 'globex/infra')
+        out = world.ok('apiary', 'accounts')
+        assert below(
+            out, '    ✓ logged in using chatgpt (~/src/acme/infra)') == [
+                '~/src/acme/infra']
+        assert below(out, '    ✓ logged in using chatgpt (~/src/solo)') == [
+            '~/src/globex/infra', '~/src/solo']
 
-    def test_borrower_of_a_dead_login(self, world):
+    def test_dead_login_names_the_hive_that_holds_it(self, world):
         world.ok('apiary', 'login', 'codex', '--hive', 'solo')
         world.ok('apiary', 'use', 'codex', 'solo')
         (world.account_home('solo', 'codex') / 'logged-in').unlink()
         out = world.ok('apiary', 'accounts')
-        assert '✗ codex   uses ~/src/solo: not logged in' in out
+        assert below(out, '    ✗ not logged in (~/src/solo)') == [
+            '~/src/acme/infra', '~/src/solo']
+
+    def test_use_of_a_hive_without_an_account(self, world):
+        world.write({**world.data(), 'accounts': {
+            '~/src/acme/infra': {'claude': {'use': '~/src/solo'}}}})
+        out = world.ok('apiary', 'accounts')
+        assert below(
+            out, '    ✗ uses ~/src/solo, which has no account') == [
+                '~/src/acme/infra']
 
     def test_unknown_is_not_a_verdict(self, world):
         world.ok('apiary', 'login', 'claude')
         out = world.ok('apiary', 'accounts', FAKE_STATUS='garbage')
-        assert '? claude  status unreadable' in out
+        assert '    ? status unreadable (exit 0) (~/src/acme/infra)\n' in out
 
     @pytest.mark.parametrize('settings', [
         {'env': {'ANTHROPIC_BASE_URL': 'secret-value'}}, []])
@@ -737,7 +941,7 @@ class TestAccounts:
         (world.home / '.claude' / 'settings.json').write_text(
             json.dumps(settings))
         out = world.ok('apiary', 'accounts')
-        assert '✗ claude' in out and 'secret-value' not in out
+        assert '    ✗ ' in out and 'secret-value' not in out
         assert 'env.ANTHROPIC_BASE_URL' in out or 'Cannot read' in out
 
     @pytest.mark.parametrize('status, shown', [
@@ -751,8 +955,32 @@ class TestAccounts:
     def test_codex_status_shows_no_part_of_a_key(self, world, status, shown):
         world.ok('apiary', 'login', 'codex')
         out = world.ok('apiary', 'accounts', FAKE_STATUS=status)
-        assert f'✓ codex   {shown or "logged in using chatgpt"}\n' in out
+        assert f'    ✓ {shown or "logged in using chatgpt"}\n' in out
         assert 'part-of-key' not in out
+
+    def test_progress_shows_on_a_terminal_while_it_loads(self, world):
+        world.ok('apiary', 'login', 'claude')
+        terminal, stderr = pty.openpty()
+        try:
+            r = subprocess.run(
+                [sys.executable, str(HIVE), 'apiary', 'accounts'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=stderr, text=True, cwd=world.hives['solo'],
+                env={'HOME': str(world.home),
+                     'PATH': f'{world.bin}:/usr/bin:/bin'})
+            assert select.select([terminal], [], [], 5)[0], 'nothing shown'
+            shown = os.read(terminal, 65536).decode()
+        finally:
+            os.close(terminal)
+            os.close(stderr)
+        assert r.returncode == 0
+        assert 'Checking accounts...' in shown
+        assert shown.endswith('\r\033[K')   # and it clears its own line
+        assert 'Checking' not in r.stdout
+
+    def test_no_progress_when_not_on_a_terminal(self, world):
+        world.ok('apiary', 'login', 'claude')
+        assert world.run('apiary', 'accounts').stderr == ''
 
 
 class TestAccountStatus:
@@ -760,6 +988,6 @@ class TestAccountStatus:
         def hang(*args, **kwargs):
             raise subprocess.TimeoutExpired('claude', 1)
         monkeypatch.setattr(hive.subprocess, 'run', hang)
-        state, detail = hive._account_status(
+        state, detail, named = hive._account_status(
             hive._AGENT_CLIS['claude'], tmp_path)
-        assert state is None and 'timed out' in detail
+        assert state is None and 'timed out' in detail and not named

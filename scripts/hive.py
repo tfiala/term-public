@@ -17,7 +17,7 @@ Subcommands:
     clone      Clone a repo into .local/ (org/repo format)
     pull       Pull all repos in .local/
   apiary       Manage the apiary (list/add/remove hives)
-    accounts   Show each hive's claude and codex account
+    accounts   Show the claude and codex accounts, and the repos on each
     login      Log a hive in to its own claude or codex account
     use        Use another hive's claude or codex account
     logout     Drop a hive's claude or codex account
@@ -2343,36 +2343,44 @@ def _stop_agent_daemon(cli: _AgentCli, home: Path) -> None:
               f'{" ".join(cli.stop_daemon)}', file=sys.stderr)
 
 
-def _account_status(cli: _AgentCli, home: Path) -> tuple[bool | None, str]:
-    """Ask the CLI whether ``home`` is logged in. None means it could not say."""
+def _account_status(cli: _AgentCli,
+                    home: Path) -> tuple[bool | None, str, bool]:
+    """Ask the CLI whether ``home`` is logged in. None means it could not say.
+
+    The last value says whether the detail names the account, so that two
+    logins showing the same name are one account.
+    """
     try:
         r = subprocess.run([cli.name, *cli.status], capture_output=True,
                            text=True, stdin=subprocess.DEVNULL,
                            env=_account_env(cli, home),
                            timeout=_ACCOUNT_STATUS_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return None, 'status timed out'
+        return None, 'status timed out', False
     except OSError as exc:
-        return None, f'status failed: {exc.strerror}'
+        return None, f'status failed: {exc.strerror}', False
     if cli.name == 'claude':
         try:
             data = json.loads(r.stdout)
             logged_in = data['loggedIn']
         except (json.JSONDecodeError, KeyError, TypeError):
-            return None, f'status unreadable (exit {r.returncode})'
+            return None, f'status unreadable (exit {r.returncode})', False
         if logged_in is not True:
-            return (False, 'not logged in') if logged_in is False else (
-                None, 'status unreadable')
+            return (False, 'not logged in', False) if logged_in is False else (
+                None, 'status unreadable', False)
         # Only the home's own login counts: a subscription, or a Console key.
         own = data.get('authMethod') == 'claude.ai' or (
             data.get('authMethod') == 'api_key'
             and data.get('apiKeySource') == '/login managed key')
         if not own:
             return False, ('not on its own login but on '
-                           f'{data.get("authMethod")}')
-        who = [data.get('email'), data.get('orgName')]
+                           f'{data.get("authMethod")}'), False
+        email, org = data.get('email'), data.get('orgName')
+        if email and org == f"{email}'s Organization":
+            org = None   # claude.ai's name for a personal account
+        who = [email, org]
         return True, ', '.join(w for w in who if w) or str(
-            data.get('authMethod', 'logged in'))
+            data.get('authMethod', 'logged in')), bool(email)
     # codex answers with its exit status. Its wording varies, and may end in
     # part of a key, so only the known start of a known line is shown.
     lines = (r.stdout + r.stderr).splitlines()
@@ -2380,16 +2388,17 @@ def _account_status(cli: _AgentCli, home: Path) -> tuple[bool | None, str]:
         return True, next(
             (line.split(' - ')[0].strip().lower() for line in lines
              if line.startswith(('Logged in', 'API key configured'))),
-            'logged in')
+            'logged in'), False
     if any(line.startswith('Not logged in') for line in lines):
-        return False, 'not logged in'
-    return None, f'status unreadable (exit {r.returncode})'
+        return False, 'not logged in', False
+    return None, f'status unreadable (exit {r.returncode})', False
 
 
-def _account_check(cli: _AgentCli, home: Path) -> tuple[bool | None, str]:
+def _account_check(cli: _AgentCli,
+                   home: Path) -> tuple[bool | None, str, bool]:
     """``_account_status``, or why a launch would be refused before it."""
     problem = _settings_problem(cli, home)
-    return (False, problem) if problem else _account_status(cli, home)
+    return (False, problem, False) if problem else _account_status(cli, home)
 
 
 def _link_shared_config(cli: _AgentCli, home: Path) -> None:
@@ -2466,7 +2475,7 @@ def _apiary_login(args: argparse.Namespace) -> None:
     if r.returncode != 0:
         _account_error(f'{cli.name} login failed (exit {r.returncode})')
     _stop_agent_daemon(cli, home)
-    logged_in, detail = _account_status(cli, home)
+    logged_in, detail, _ = _account_status(cli, home)
     if not logged_in:
         _account_error(f'{cli.name} login not confirmed: {detail}',
                        'Nothing was recorded; run it again.')
@@ -2550,36 +2559,152 @@ def _release_hive_accounts(hive: Path) -> None:
         _set_account(hive, cli, None)
 
 
+# `hive apiary accounts` lists repos under the forge they are on, when
+# apiary.json names the forges by the start of their repos' origin URLs:
+#   "repo_groups": [{"label": "GitHub", "url_prefix": "https://github.com/"}]
+_OTHER_REPO_GROUP = 'Other'
+
+# Where an account sorts within its CLI's section.
+_NAMED_ACCOUNT, _UNNAMED_LOGIN, _NO_ACCOUNT = range(3)
+
+
+@dataclass(frozen=True)
+class _AccountHeading:
+    """One account in the listing. Hives with equal headings share it."""
+    rank: int
+    text: str
+    holder: str = ''   # the hive holding a login that its CLI gives no name
+    state: bool | None = None   # logged in, or None if its CLI could not say
+
+
+def _load_repo_groups() -> list[tuple[str, str]]:
+    """The configured (label, origin URL prefix) pairs, in config order."""
+    raw = (_read_apiary_data() or {}).get('repo_groups', [])
+    try:
+        groups = [(group['label'], group['url_prefix']) for group in raw]
+    except (TypeError, KeyError):
+        _invalid_apiary_config()
+    if not all(isinstance(value, str) and value
+               for group in groups for value in group):
+        _invalid_apiary_config()
+    return groups
+
+
+def _repo_group(url: str, groups: list[tuple[str, str]]) -> str:
+    """The label of the first configured group whose prefix starts ``url``."""
+    return next((label for label, prefix in groups if url.startswith(prefix)),
+                _OTHER_REPO_GROUP)
+
+
+def _repo_name(url: str) -> str:
+    """A repo's own name: the last part of its origin URL."""
+    return re.split('[/:]', url)[-1] or url
+
+
+def _hive_repo_urls(hive: Path) -> list[str]:
+    """The origin URLs of a hive's member repos, each once."""
+    try:
+        repos = _discover_repos(hive)
+    except OSError:
+        return []   # the hive's directory is gone, or cannot be read
+    urls = {_get_origin_url(repo) for repo, _nested in repos}
+    return sorted(url for url in urls if url)
+
+
+def _with_hive(text: str, hive: str) -> str:
+    """``text``, then in parentheses the hive that tells it from its like."""
+    return f'{text} {C.dim(f"({hive})")}' if hive else text
+
+
 def _apiary_accounts(args: argparse.Namespace) -> None:
-    """Show each hive's claude and codex account, asking each CLI."""
+    """Show each agent CLI's accounts and the repos on each, asking each CLI.
+
+    Repos are listed under the configured group of their forge, then the CLI,
+    then the account.
+    """
     hives = _load_apiary()
     if not hives:
         print(f'No hives configured in {_APIARY_CONFIG}')
         return
-    accounts = _load_accounts()
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        checks = {
-            (hive, name): pool.submit(_account_check, _AGENT_CLIS[name],
-                                      Path(entry['home']).expanduser())
-            for hive, entries in accounts.items()
-            for name, entry in entries.items() if 'home' in entry}
-    marks = {True: CHECK(), False: CROSS(), None: '?'}
+    by_path: dict[Path, Path] = {}   # a hive listed twice is one hive
     for hive in hives:
-        print(f'  {_display_path(hive)}')
+        by_path.setdefault(hive.resolve(), hive)
+    accounts = _load_accounts()
+    groups = _load_repo_groups()
+
+    spinner = _Spinner()
+    spinner.start('Checking accounts...')
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            checks = {
+                (hive, name): pool.submit(_account_check, _AGENT_CLIS[name],
+                                          Path(entry['home']).expanduser())
+                for hive, entries in accounts.items()
+                for name, entry in entries.items() if 'home' in entry}
+            urls = {hive: pool.submit(_hive_repo_urls, hive)
+                    for hive in by_path}
+    finally:
+        spinner.stop()
+
+    def shown(hive: Path) -> str:
+        return _display_path(by_path.get(hive, hive))
+
+    def heading(hive: Path, name: str) -> _AccountHeading:
+        entry = accounts.get(hive, {}).get(name)
+        if entry is None:
+            return _AccountHeading(_NO_ACCOUNT, 'none')
+        owner = hive
+        if 'use' in entry:
+            chain, home = _account_chain(hive, name)
+            if home is None:
+                return _AccountHeading(
+                    _UNNAMED_LOGIN,
+                    f'uses {entry["use"]}, which has no account', state=False)
+            owner = chain[-1]
+        state, detail, named = checks[owner, name].result()
+        if named:
+            return _AccountHeading(_NAMED_ACCOUNT, detail, state=state)
+        return _AccountHeading(_UNNAMED_LOGIN, detail, shown(owner), state)
+
+    # Group label, then CLI, then account: the (repo name, hive) pairs on it.
+    # A hive without a repo is listed by its own path.
+    listing: dict[str, dict[str, dict[_AccountHeading, set]]] = {}
+    for hive in by_path:
+        found = urls[hive].result()
+        repos = ([(_repo_group(url, groups), _repo_name(url)) for url in found]
+                 or [(_OTHER_REPO_GROUP, shown(hive))])
         for name in _AGENT_CLIS:
-            entry = accounts.get(hive.resolve(), {}).get(name)
-            if entry is None:
-                print(f'      {C.dim(f"{name:7} none")}')
-            elif 'use' in entry:
-                chain, home = _account_chain(hive, name)
-                logged_in, detail = (
-                    checks[chain[-1], name].result() if home
-                    else (False, 'which has no account'))
-                print(f'    {marks[logged_in]} {name:7} uses {entry["use"]}: '
-                      f'{detail}')
-            else:
-                logged_in, detail = checks[hive.resolve(), name].result()
-                print(f'    {marks[logged_in]} {name:7} {detail}')
+            account = heading(hive, name)
+            for label, repo in repos:
+                (listing.setdefault(label, {}).setdefault(name, {})
+                 .setdefault(account, set()).add((repo, shown(hive))))
+
+    # Whatever reads the same as its neighbor is followed by its hive's path.
+    marks = {True: CHECK(), False: CROSS(), None: '?'}
+    order = dict.fromkeys([label for label, _ in groups] + [_OTHER_REPO_GROUP])
+    for index, label in enumerate(g for g in order if g in listing):
+        if groups:
+            print(('\n' if index else '') + f'━━ {label} ━━')
+        for name, by_account in listing[label].items():
+            print(f'  {name}')
+            texts = [account.text for account in by_account]
+            for account in sorted(by_account, key=lambda a: (
+                    a.rank, a.text.lower(), a.holder)):
+                unset = account.rank == _NO_ACCOUNT
+                # A login that is not working is fixed at the hive holding it.
+                holder = account.holder if (
+                    account.state is not True
+                    or texts.count(account.text) > 1) else ''
+                print(f'      {C.dim(account.text)}' if unset else
+                      f'    {marks[account.state]} '
+                      f'{_with_hive(account.text, holder)}')
+                names = [repo for repo, _ in by_account[account]]
+                for repo, where in sorted(
+                        by_account[account],
+                        key=lambda r: (r[0].lower(), r[1])):
+                    line = _with_hive(
+                        repo, where if names.count(repo) > 1 else '')
+                    print(f'        {C.dim(line) if unset else line}')
 
 
 def _launch_agent(cli_name: str, agent_args: list[str]) -> None:
@@ -2600,7 +2725,7 @@ def _launch_agent(cli_name: str, agent_args: list[str]) -> None:
     if home.is_dir():
         _link_shared_config(cli, home)
         _refuse_overriding_settings(cli, home)
-        logged_in, detail = _account_status(cli, home)
+        logged_in, detail, _ = _account_status(cli, home)
     if logged_in is False:
         _account_error(
             f'The {cli_name} account of {_display_path(owner)} is {detail}',
@@ -5652,7 +5777,8 @@ def main():
     apiary_rm = apiary_sub.add_parser('remove', help='Remove a hive from the apiary')
     apiary_rm.add_argument('path', nargs='?', help='Path to remove (default: cwd)')
     apiary_sub.add_parser(
-        'accounts', help="Show each hive's claude and codex account")
+        'accounts',
+        help='Show the claude and codex accounts, and the repos on each')
     apiary_login = apiary_sub.add_parser(
         'login', help='Log a hive in to its own claude or codex account',
         usage='%(prog)s [-h] [--hive HIVE] {claude,codex} [-- LOGIN_ARG ...]',
