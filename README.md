@@ -586,12 +586,61 @@ independently, and hives can share one:
 hive apiary login claude                  # log this hive in to its own account
 hive apiary login codex --hive acme/infra # or another, by name or path
 hive apiary use codex acme/infra          # use that hive's account here
-hive apiary accounts                      # what every hive uses
+hive apiary accounts                      # every account, and the repos on it
 hive apiary logout codex                  # drop it
 
 hive claude --resume                      # start a session on this hive's account
 hive codex exec "run the tests"
 ```
+
+`hive apiary accounts` asks each CLI about each login, and lists the accounts
+with the repos on them: claude's accounts by name, then codex's, with the hives
+that have no account last under `none`.
+
+```text
+━━ Forgejo (home) ━━
+  claude
+    ✓ amy@example.com
+        infra
+        site
+      none
+        tools
+  codex
+    ✓ logged in using chatgpt
+        infra
+      none
+        site
+        tools
+
+━━ GitHub ━━
+  claude
+  ...
+```
+
+A hive is listed by the name of its repo, taken from the origin URL of the
+clones in it, or by its own path if it has none. Where two entries of one list
+would read the same, each is followed by its hive's path, such as
+`infra (~/src/acme/infra)`. Codex gives its logins no name, so two of them are
+told apart the same way, and so is any login that is not working: that hive is
+the one to log in again.
+
+The groups are yours to name, in `~/.config/hive/apiary.json`. Each one is a
+label and the start of an origin URL, as `git config remote.origin.url` prints
+it but without `.git` or a user name in an `https` URL:
+
+```json
+"repo_groups": [
+  {"label": "Forgejo (home)", "url_prefix": "https://git.example.com/"},
+  {"label": "GitHub", "url_prefix": "https://github.com/"},
+  {"label": "GitHub", "url_prefix": "git@github.com:"}
+]
+```
+
+Groups are shown in this order, and a repo goes to the first one that matches
+it. Entries with one label are one group, which is how a forge cloned over both
+`https` and `ssh` stays together. Repos that match none are under `Other`, and
+so is a hive with no repo. With no `repo_groups` at all there are no group
+headings.
 
 `hive claude` and `hive codex` pass every argument on untouched and keep the
 current directory. They use the account of the apiary hive that contains it,
