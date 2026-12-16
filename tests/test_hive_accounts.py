@@ -1317,6 +1317,255 @@ class TestDefaultAccount:
         assert r.returncode == 2 and 'not allowed with' in r.stderr
 
 
+@pytest.mark.parametrize('url, org', [
+    ('https://github.com/Acme/widget', 'acme'),
+    ('https://github.com/acme/widget.git', 'acme'),
+    ('https://user@git.example.com:3000/acme/widget', 'acme'),
+    ('https://git.example.com/acme/sub/widget', 'acme'),
+    ('git@github.com:acme/widget.git', 'acme'),
+    ('github-acme:acme/widget', 'acme'),   # an ssh config host alias
+    ('ssh://git@git.example.com:2222/acme/widget', 'acme'),
+    ('https://github.com/widget', None),
+    ('/srv/git/acme/widget', None),
+    ('../acme/widget', None),
+    ('file:///srv/git/acme/widget', None),
+    ('https://github.com/-x/widget', None),
+])
+def test_org_name(url, org):
+    assert hive._org_name(url) == org
+
+
+class TestPropertyAccount:
+    """acme/infra and solo are in the org acme; globex/infra in globex."""
+
+    @pytest.fixture
+    def world(self, world):
+        world.clone('acme/infra', 'https://github.com/Acme/infra.git')
+        world.clone('solo', 'github-acme:acme/solo')   # an ssh host alias
+        world.clone('globex/infra', 'git@github.com:globex/infra')
+        return world
+
+    def property_home(self, world, cli: str, name: str = 'acme') -> Path:
+        return world.home / f'.config/hive/accounts/property-{name}' / cli
+
+    @pytest.mark.parametrize('cli', ['claude', 'codex'])
+    def test_login_records_a_home_and_no_credential(self, world, cli):
+        out = world.ok('apiary', 'login', cli, '--property', 'ACME',
+                       stdin='the-token', cwd=world.home)
+        assert world.data()['property_accounts'] == {'acme': {cli: {
+            'home': f'~/.config/hive/accounts/property-acme/{cli}'}}}
+        assert world.accounts() == {}
+        assert ((self.property_home(world, cli) / 'logged-in').read_text()
+                == 'the-token')
+        assert 'the-token' not in world.config.read_text() + out
+        assert out.startswith(f'Logging property acme in to {cli}\n')
+        assert out.splitlines()[-1].startswith(f'✓ Property acme {cli}:')
+
+    def test_its_hives_without_one_of_their_own_use_it(self, world):
+        world.ok('apiary', 'login', 'codex', '--property', 'acme')
+        world.ok('apiary', 'login', 'codex', '--default')
+        world.ok('apiary', 'login', 'codex', '--hive', 'acme/infra')
+        home = str(self.property_home(world, 'codex'))
+        assert world.session('codex', cwd=world.hives['solo'])['home'] == home
+        assert world.session('codex')['home'] == str(
+            world.account_home('acme/infra', 'codex'))
+        assert world.session('codex', cwd=world.hives['globex/infra'])[
+            'home'] == str(world.home / '.config/hive/accounts/default/codex')
+
+    def test_is_per_cli(self, world):
+        world.ok('apiary', 'login', 'codex', '--property', 'acme')
+        world.ok('apiary', 'login', 'claude', '--default')
+        assert world.session('claude', cwd=world.hives['solo'])['home'] == str(
+            world.home / '.config/hive/accounts/default/claude')
+
+    def test_a_name_no_hive_is_in_is_refused(self, world):
+        before = world.config.read_bytes()
+        err = world.refused('apiary', 'login', 'codex', '--property', 'acne')
+        assert 'No hive in the apiary has repos in an org named acne' in err
+        assert 'Properties: acme, globex' in err
+        assert world.config.read_bytes() == before
+        assert not (world.home / '.config/hive/accounts').exists()
+
+    def test_can_use_a_hives_account(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'globex/infra')
+        out = world.ok('apiary', 'use', 'codex', 'globex/infra',
+                       '--property', 'acme')
+        assert out == ('✓ Property acme uses the codex account of '
+                       '~/src/globex/infra\n')
+        assert world.data()['property_accounts'] == {
+            'acme': {'codex': {'use': '~/src/globex/infra'}}}
+        assert world.session('codex', cwd=world.hives['solo'])['home'] == str(
+            world.account_home('globex/infra', 'codex'))
+
+    def test_a_hive_it_uses_cannot_log_out_or_leave(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'globex/infra')
+        world.ok('apiary', 'use', 'codex', 'globex/infra', '--property',
+                 'acme')
+        used_by = ('The codex account of ~/src/globex/infra is used by:\n'
+                   '  property acme\n'
+                   "  Drop property acme's use first: hive apiary logout "
+                   'codex --property acme\n')
+        assert used_by in world.refused('apiary', 'logout', 'codex',
+                                        '--hive', 'globex/infra')
+        assert used_by in world.refused('apiary', 'remove',
+                                        str(world.hives['globex/infra']))
+        shutil.rmtree(world.hives['globex/infra'])
+        r = world.run('apiary', 'cleanup', cwd=world.home)
+        assert r.returncode == 1 and 'property acme' in r.stdout
+
+    def test_borrowers_are_hives_then_properties_then_the_default(
+            self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'globex/infra')
+        world.ok('apiary', 'use', 'claude', 'globex/infra', '--default')
+        world.ok('apiary', 'use', 'claude', 'globex/infra', '--property',
+                 'acme')
+        world.ok('apiary', 'use', 'claude', 'globex/infra', '--hive', 'solo')
+        err = world.refused('apiary', 'logout', 'claude', '--hive',
+                            'globex/infra')
+        assert err.splitlines()[1:4] == ['  ~/src/solo', '  property acme',
+                                         '  the apiary default']
+
+    def test_logout(self, world):
+        world.ok('apiary', 'login', 'claude', '--property', 'acme')
+        world.ok('apiary', 'login', 'claude', '--default')
+        out = world.ok('apiary', 'logout', 'claude', '--property', 'acme')
+        assert out.startswith('✓ Property acme logged out of claude\n')
+        assert out.endswith('  Its hives without one of their own now use '
+                            'the apiary default claude account\n')
+        assert not (self.property_home(world, 'claude')
+                    / 'logged-in').exists()
+        assert world.data()['property_accounts'] == {}
+        err = world.refused('apiary', 'logout', 'claude', '--property',
+                            'acme')
+        assert err.startswith('✗ Property acme has no claude account\n')
+
+    def test_logout_of_its_use(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'globex/infra')
+        world.ok('apiary', 'use', 'codex', 'globex/infra', '--property',
+                 'acme')
+        out = world.ok('apiary', 'logout', 'codex', '--property', 'acme')
+        assert out == ('✓ Property acme no longer uses the codex account of '
+                       '~/src/globex/infra\n')
+
+    def test_a_property_no_hive_is_in_any_more_can_log_out(self, world):
+        world.ok('apiary', 'login', 'codex', '--property', 'globex')
+        world.ok('apiary', 'remove', str(world.hives['globex/infra']))
+        world.ok('apiary', 'logout', 'codex', '--property', 'globex')
+        assert world.data()['property_accounts'] == {}
+
+    @pytest.mark.parametrize('own', ['login', 'use'])
+    def test_a_hive_logout_says_it_now_uses_the_propertys(self, world, own):
+        world.ok('apiary', 'login', 'codex', '--property', 'acme')
+        world.ok('apiary', 'login', 'codex', '--default')
+        if own == 'login':
+            world.ok('apiary', 'login', 'codex')
+        else:
+            world.ok('apiary', 'login', 'codex', '--hive', 'globex/infra')
+            world.ok('apiary', 'use', 'codex', 'globex/infra')
+        out = world.ok('apiary', 'logout', 'codex')
+        assert out.endswith('  It now uses the codex account of property '
+                            'acme\n')
+
+    def test_no_account_names_its_property_as_a_way_to_set_one(self, world):
+        err = world.refused('claude')
+        assert ("Or set its property's:    hive apiary login claude "
+                '--property acme\n') in err
+        world.write({'hives': [f'~/src/{rel}' for rel in world.hives]})
+        shutil.rmtree(world.hives['acme/infra'] / 'repo-1' / '.git')
+        assert 'property' not in world.refused('claude')
+
+    def test_dead_login_names_it(self, world):
+        world.ok('apiary', 'login', 'claude', '--property', 'acme')
+        (self.property_home(world, 'claude') / 'logged-in').unlink()
+        err = world.refused('claude')
+        assert 'The claude account of property acme is' in err
+        assert 'hive apiary login claude --property acme' in err
+
+    def test_a_broken_use_does_not_go_on_to_the_default(self, world):
+        world.ok('apiary', 'login', 'claude', '--default')
+        world.write({**world.data(), 'property_accounts': {
+            'acme': {'claude': {'use': '~/src/globex/infra'}}}})
+        err = world.refused('claude')
+        assert ('~/src/acme/infra uses the claude account of '
+                '~/src/globex/infra, which has none') in err
+
+    def test_a_hive_in_two_orgs_is_in_neither(self, world):
+        world.clone('acme/infra', 'https://github.com/globex/tools',
+                    name='repo-2')
+        world.ok('apiary', 'login', 'codex', '--default')
+        default = str(world.home / '.config/hive/accounts/default/codex')
+        assert world.session('codex')['home'] == default
+        world.ok('apiary', 'login', 'codex', '--property', 'globex')
+        err = world.refused('codex')
+        assert 'No codex account for ~/src/acme/infra' in err
+        assert 'Its repos are in more than one org, acme, globex' in err
+        assert 'hive apiary login codex --hive ~/src/acme/infra' in err
+        assert world.session('codex', cwd=world.hives['solo'])[
+            'home'] == default
+        world.ok('apiary', 'login', 'codex')
+        assert world.session('codex')['home'] == str(
+            world.account_home('acme/infra', 'codex'))
+
+    def test_list_shows_each_hives_property(self, world):
+        world.clone('acme/infra', 'https://github.com/globex/tools',
+                    name='repo-2')
+        assert rows(world.ok('apiary', 'list')) == [
+            '✓ ~/src/acme/infra  no property: repos in acme, globex',
+            '✓ ~/src/globex/infra  property globex',
+            '✓ ~/src/solo  property acme',
+        ]
+
+    def test_listing_puts_its_hives_under_its_account(self, world):
+        world.ok('apiary', 'login', 'codex', '--property', 'acme')
+        world.ok('apiary', 'login', 'codex', '--default')
+        codex = rows(world.ok('apiary', 'accounts').split('  codex\n')[1])
+        assert codex == [
+            '✓ logged in using chatgpt (property acme)', 'infra', 'solo',
+            '✓ logged in using chatgpt (the apiary default)', 'infra']
+
+    def test_listing_a_hive_in_two_orgs(self, world):
+        world.clone('acme/infra', 'https://github.com/globex/tools',
+                    name='repo-2')
+        world.ok('apiary', 'login', 'codex', '--property', 'acme')
+        codex = rows(world.ok('apiary', 'accounts').split('  codex\n')[1])
+        assert codex[-3:] == ['none: repos in more than one org',
+                              'infra', 'tools']
+
+    def test_move_carries_its_use_along(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'globex/infra')
+        world.ok('apiary', 'use', 'codex', 'globex/infra', '--property',
+                 'acme')
+        world.ok('apiary', 'move', 'globex/infra',
+                 str(world.home / 'src' / 'globex-2'), cwd=world.home)
+        assert world.data()['property_accounts'] == {
+            'acme': {'codex': {'use': '~/src/globex-2'}}}
+
+    def test_removing_hives_keeps_it(self, world):
+        world.ok('apiary', 'login', 'claude', '--property', 'acme')
+        before = world.data()['property_accounts']
+        world.ok('apiary', 'remove', str(world.hives['solo']))
+        assert world.data()['property_accounts'] == before
+
+    @pytest.mark.parametrize('properties', [
+        [],
+        {'acme': 'x'},
+        {'acme': {'claude': {'token': 'x'}}},
+        {'Acme': {'claude': {'home': 'x'}}},
+        {'../x': {'claude': {'home': 'x'}}},
+    ])
+    def test_malformed_property_accounts_are_refused(self, world,
+                                                     properties):
+        world.write({**world.data(), 'property_accounts': properties})
+        assert 'Invalid apiary config' in world.refused('claude')
+
+    @pytest.mark.parametrize('other', [['--hive', 'solo'], ['--default']])
+    def test_property_with_another_owner_is_a_usage_error(self, world,
+                                                          other):
+        r = world.run('apiary', 'login', 'claude', '--property', 'acme',
+                      *other)
+        assert r.returncode == 2 and 'not allowed with' in r.stderr
+
+
 def rows(out: str) -> list[str]:
     """The listing's lines, without their indentation."""
     return [line.strip() for line in out.splitlines()]

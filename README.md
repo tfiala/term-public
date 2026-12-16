@@ -620,8 +620,21 @@ hive claude --resume                      # start a session on this hive's accou
 hive codex exec "run the tests"
 ```
 
+A property is the hives whose repos are all in one forge org, such as every
+hive with clones of `github.com/acme/...`. It is named for the org, in lower
+case, whatever the forge or host alias: `git@github.com:Acme/infra` and
+`github-acme:acme/site` are both in `acme`. `hive apiary list` shows each
+hive's property. A property can have an account for each CLI, which its hives
+without one of their own use. Give `--property` and the org instead of a hive:
+
+```bash
+hive apiary login codex --property acme   # a login of the property's own
+hive apiary use claude acme/infra --property acme  # or uses a hive's account
+hive apiary logout codex --property acme  # drop it
+```
+
 The apiary can also have a default account for each CLI, which every hive
-without one of its own uses. Give `--default` instead of a hive:
+without one of its own or its property's uses. Give `--default` instead:
 
 ```bash
 hive apiary login claude --default        # a login of the default's own
@@ -629,11 +642,16 @@ hive apiary use codex acme/infra --default  # or uses a hive's account
 hive apiary logout claude --default       # drop it
 ```
 
-A hive's own account, or its `use` of another hive's, always wins over the
-default. `use` takes only a hive that has an account of its own, never one that
-is only on the default. A hive whose account the default uses cannot log out,
-be removed or be cleaned up until the default stops using it, and `hive apiary
-move` carries the default's `use` along.
+A hive's own account, or its `use` of another hive's, always wins; then its
+property's; then the default. `use` takes only a hive that has an account of
+its own, never one that is only on its property's or the default. A hive whose
+account a property or the default uses cannot log out, be removed or be cleaned
+up until that use is dropped, and `hive apiary move` carries the use along.
+
+A hive whose repos are in more than one org is in no property. It goes on to
+the default, unless one of those orgs has a property account: then which one
+it should use is unknown, and `hive claude` and `hive codex` refuse to start
+until it has an account of its own.
 
 `hive apiary accounts` asks each CLI about each login, and lists the accounts
 with the repos on them: claude's accounts by name, then codex's, with the hives

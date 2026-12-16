@@ -17,6 +17,7 @@ Subcommands:
     clone      Clone a repo into .local/ (org/repo format)
     pull       Pull all repos in .local/
   apiary       Manage the apiary (list/add/remove/move hives)
+    list       List the hives, each with its property: its repos' forge org
     cleanup    Remove the hives whose directories are gone [--dry-run]
     move       Move a hive's directory, keeping its place and accounts
     accounts   Show the claude and codex accounts, and the repos on each
@@ -24,7 +25,8 @@ Subcommands:
     login      Log a hive in to its own claude or codex account
     use        Use another hive's claude or codex account
     logout     Drop a hive's claude or codex account
-               (each with --default: the account of hives without one)
+               (each with --property NAME: the account of a property's
+               hives without one; --default: of any hive without one)
   claude       Start claude on this hive's account, passing all arguments on
   codex        Start codex on this hive's account, passing all arguments on
   tmux         Start or attach to a tmux dev session for a hive
@@ -68,6 +70,7 @@ Examples:
   hive.py apiary accounts --group github
   hive.py apiary login claude
   hive.py apiary use codex flow
+  hive.py apiary login codex --property acme
   hive.py apiary login claude --default
   hive.py claude --resume
   hive.py codex exec "run the tests"
@@ -2065,11 +2068,13 @@ def cmd_apiary(args: argparse.Namespace) -> None:
         if not hives:
             print(f'No hives configured in {_APIARY_CONFIG}')
             return
+        orgs = _apiary_orgs()
         for h in hives:
             display = _display_path(h)
             gone = _hive_gone(h)
             if gone is False:
-                print(f'  {CHECK()} {display}')
+                print(f'  {CHECK()} {display}'
+                      + _property_shown(orgs.get(h, [])))
             else:
                 why = 'not found' if gone else 'cannot be checked'
                 print(f'  {CROSS()} {display} {C.dim(f"({why})")}')
@@ -2104,6 +2109,15 @@ def cmd_apiary(args: argparse.Namespace) -> None:
             _account_error(*refusal)
         _forget_hives([path])
         print(f'{CHECK()} Removed {_display_path(path)}')
+
+
+def _property_shown(orgs: list[str]) -> str:
+    """After a hive in `hive apiary list`: its property, from its orgs."""
+    if not orgs:
+        return ''
+    text = (f'property {orgs[0]}' if len(orgs) == 1
+            else 'no property: repos in ' + ', '.join(orgs))
+    return f'  {C.dim(text)}'
 
 
 def _hive_overlap(path: Path, hives: list[Path]) -> str | None:
@@ -2312,10 +2326,11 @@ def _repair_worktrees(hive: Path, inner: dict[Path, list[Path]]) -> bool:
 def _rehome_hive(old: Path, new: Path) -> None:
     """Point the apiary's record of hive ``old`` at ``new`` (both resolved),
     in one write: its place in the list, its account entries, and every
-    ``use`` of its account, the apiary default's included.
+    ``use`` of its account, a property's or the apiary default's included.
     """
-    def moved(path: Path | None) -> Path | None:
-        return new if path is not None and path.resolve() == old else path
+    def moved(owner: Path | _Property | None) -> Path | _Property | None:
+        return (new if isinstance(owner, Path) and owner.resolve() == old
+                else owner)
 
     def change(data: dict) -> dict:
         data['hives'] = [_storable_path(moved(h))
@@ -2434,19 +2449,66 @@ def _account_error(*lines: str):
     sys.exit(1)
 
 
-# An account's owner is a hive, or None for the apiary's default: the account
-# of every hive that has none of its own. apiary.json keeps the default's
-# entries under "default_accounts", shaped as a hive's under "accounts".
+# An account's owner is a hive; a property, the hives whose repos are in one
+# forge org, named for it on whichever forge; or None, for the apiary default.
+# A hive with no account of its own has its property's, else the default's.
+# apiary.json keeps a property's entries under "property_accounts" by name,
+# and the default's under "default_accounts", shaped as a hive's under
+# "accounts".
 
 
-def _load_accounts() -> dict[Path | None, dict[str, dict[str, str]]]:
-    """Account entries by owner (resolved hive path, or None for the
-    apiary default), then CLI name."""
+@dataclass(frozen=True)
+class _Property:
+    """The hives whose repos are all in the forge org ``name``."""
+    name: str
+
+
+# A property's name: its org's, which a forge matches in any case.
+_PROPERTY_NAME = re.compile(r'[a-z0-9][a-z0-9._-]*')
+
+
+def _org_name(url: str) -> str | None:
+    """The org (or user) a repo is in, by its origin URL: the first part of
+    its path on the forge, in lower case. None for a local path."""
+    if '://' in url:
+        parsed = urlparse(url)
+        path = parsed.path if parsed.scheme != 'file' and parsed.netloc else ''
+    else:   # [user@]host:path, which git reads as such when no / comes first
+        match = re.fullmatch(r'[^/:]+:(.*)', url)
+        path = match.group(1) if match else ''
+    parts = [part for part in path.split('/') if part]
+    name = parts[0].casefold() if len(parts) > 1 else ''
+    return name if _PROPERTY_NAME.fullmatch(name) else None
+
+
+def _hive_orgs(hive: Path, urls: list[str] | None = None) -> list[str]:
+    """The orgs of a hive's member repos, sorted: if one, it is the hive's
+    property. ``urls``: their origin URLs, if already known."""
+    if urls is None:
+        urls = _hive_repo_urls(hive)
+    return sorted({org for org in map(_org_name, urls) if org})
+
+
+def _apiary_orgs() -> dict[Path, list[str]]:
+    """Each apiary hive's orgs, by its path as listed."""
+    hives = _load_apiary() or []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return dict(zip(hives, pool.map(_hive_orgs, hives)))
+
+
+def _load_accounts() -> dict[Path | _Property | None,
+                             dict[str, dict[str, str]]]:
+    """Account entries by owner (resolved hive path, property, or None for
+    the apiary default), then CLI name."""
     data = _read_apiary_data() or {}
-    accounts: dict[Path | None, dict[str, dict[str, str]]] = {}
+    accounts: dict[Path | _Property | None, dict[str, dict[str, str]]] = {}
     try:
         owners = [(Path(hive).expanduser().resolve(), entries)
                   for hive, entries in data.get('accounts', {}).items()]
+        for name, entries in data.get('property_accounts', {}).items():
+            if not _PROPERTY_NAME.fullmatch(name):
+                _invalid_apiary_config()
+            owners.append((_Property(name), entries))
         owners.append((None, data.get('default_accounts', {})))
         for owner, entries in owners:
             for cli, entry in entries.items():
@@ -2464,34 +2526,53 @@ def _with_accounts(data: dict, accounts: dict) -> dict:
     """The config ``data`` holding ``accounts``, keyed as from
     ``_load_accounts``."""
     hives = {_storable_path(h): entries for h, entries in accounts.items()
-             if h is not None and entries}
+             if isinstance(h, Path) and entries}
+    properties = {p.name: entries for p, entries in accounts.items()
+                  if isinstance(p, _Property) and entries}
     default = accounts.get(None) or {}
     if hives or 'accounts' in data:
         data['accounts'] = hives
+    if properties or 'property_accounts' in data:
+        data['property_accounts'] = properties
     if default or 'default_accounts' in data:
         data['default_accounts'] = default
     return data
 
 
-def _owner_key(owner: Path | None) -> Path | None:
-    return None if owner is None else owner.resolve()
+def _owner_key(owner: Path | _Property | None) -> Path | _Property | None:
+    return owner.resolve() if isinstance(owner, Path) else owner
 
 
-def _owner_shown(owner: Path | None) -> str:
-    return 'the apiary default' if owner is None else _display_path(owner)
+def _owner_shown(owner: Path | _Property | None) -> str:
+    if owner is None:
+        return 'the apiary default'
+    if isinstance(owner, _Property):
+        return f'property {owner.name}'
+    return _display_path(owner)
 
 
-def _owner_option(owner: Path | None) -> str:
+def _owner_option(owner: Path | _Property | None) -> str:
     """The option naming ``owner`` to an account command, quoted for a
     shell."""
-    return '--default' if owner is None else _hive_option(owner)
+    if owner is None:
+        return '--default'
+    if isinstance(owner, _Property):
+        return f'--property {shlex.quote(owner.name)}'
+    return _hive_option(owner)
+
+
+def _owner_order(owner: Path | _Property | None) -> tuple[int, str]:
+    """Hives, then properties, then the apiary default."""
+    if isinstance(owner, Path):
+        return 0, str(owner)
+    return (1, owner.name) if owner else (2, '')
 
 
 def _sentence(text: str) -> str:
     return text[:1].upper() + text[1:]
 
 
-def _set_account(owner: Path | None, cli: str,
+def _set_account(owner: Path | _Property | None, cli: str,
                  entry: dict[str, str] | None) -> None:
     """Record one owner's account entry, or drop it when ``entry`` is None."""
     def change(data: dict) -> dict:
@@ -2505,25 +2586,45 @@ def _set_account(owner: Path | None, cli: str,
     _rewrite_apiary(change)
 
 
-def _account_chain(owner: Path | None, cli: str
-                   ) -> tuple[list[Path | None], Path | None]:
+def _account_chain(owner: Path | _Property | None, cli: str,
+                   orgs: list[str] | None = None
+                   ) -> tuple[list[Path | _Property | None], Path | None]:
     """Follow ``use`` links from ``owner``: the owners visited, and the home
     the last one logs in to. ``owner``, if a hive with no account of its own,
-    goes on to the apiary default. The home is None if there is no account,
-    or on a loop.
+    goes on to its property's account if that has one, else the apiary
+    default's; a property with none goes on to the default's. The home is
+    None if there is no account, or on a loop.
+
+    A hive whose repos are in more than one org is in no property. If one of
+    those orgs' properties has an account, which one the hive should have is
+    unknown: the chain is the hive alone, with no home. ``orgs``: the hive's
+    orgs, if already known.
     """
     accounts = _load_accounts()
-    chain: list[Path | None] = []
+    chain: list[Path | _Property | None] = []
     current = _owner_key(owner)
     while current not in chain:
         chain.append(current)
         entry = accounts.get(current, {}).get(cli)
         if entry is None:
-            # Only the hive it starts at: a `use` of a hive without an
-            # account of its own is broken, not the default's.
+            # Only from the owner it starts at: a `use` of a hive without an
+            # account of its own is broken, not the property's or default's.
             if current is None or len(chain) > 1:
                 return chain, None
-            current = None
+            if isinstance(current, _Property):
+                current = None
+                continue
+            named = {p.name for p, entries in accounts.items()
+                     if isinstance(p, _Property) and cli in entries}
+            if not named:   # no need to ask git
+                current = None
+                continue
+            if orgs is None:
+                orgs = _hive_orgs(current)
+            with_account = [org for org in orgs if org in named]
+            if len(orgs) > 1 and with_account:
+                return chain, None
+            current = _Property(with_account[0]) if with_account else None
         elif 'home' in entry:
             return chain, Path(entry['home']).expanduser()
         else:
@@ -2531,18 +2632,19 @@ def _account_chain(owner: Path | None, cli: str
     return chain, None
 
 
-def _account_borrowers(hive: Path, cli: str) -> list[Path | None]:
+def _account_borrowers(hive: Path, cli: str
+                       ) -> list[Path | _Property | None]:
     """The owners whose ``cli`` account is a direct ``use`` of ``hive``'s:
-    hives, then None if it is the apiary default's."""
+    hives, then properties, then None if it is the apiary default's."""
     return sorted(
         (h for h, entries in _load_accounts().items()
          if 'use' in entries.get(cli, {})
          and Path(entries[cli]['use']).expanduser().resolve()
          == hive.resolve()),
-        key=lambda h: (h is None, str(h)))
+        key=_owner_order)
 
 
-def _new_account_home(owner: Path | None, cli: str) -> str:
+def _new_account_home(owner: Path | _Property | None, cli: str) -> str:
     """Storable path of the login home for an owner's own account.
 
     For a hive: leaf name plus path hash, as hives may share a leaf name. A
@@ -2551,6 +2653,8 @@ def _new_account_home(owner: Path | None, cli: str) -> str:
     """
     if owner is None:
         base = 'default'
+    elif isinstance(owner, _Property):
+        base = f'property-{owner.name}'
     else:
         resolved = owner.resolve()
         digest = hashlib.sha256(str(resolved).encode()).hexdigest()[:12]
@@ -2759,22 +2863,40 @@ def _shell_path(path: Path) -> str:
             else shlex.quote(shown))
 
 
-def _login_hint(cli: str, owner: Path | None) -> tuple[str, ...]:
+def _login_hint(cli: str, owner: Path | _Property | None
+                ) -> tuple[str, ...]:
     where = _owner_option(owner)
     return (f'Log in:                   hive apiary login {cli} {where}',
             f"Or use another hive's:    hive apiary use {cli} <other> {where}")
 
 
-def _account_owner(args: argparse.Namespace,
-                   orphans: bool = False) -> Path | None:
-    """The owner an account command acts on: ``--default``, or a hive (see
-    ``_account_hive`` for ``orphans``)."""
-    return None if args.default else _account_hive(args.hive, orphans)
+def _account_owner(args: argparse.Namespace, orphans: bool = False
+                   ) -> Path | _Property | None:
+    """The owner an account command acts on: ``--default``, ``--property``,
+    or a hive (see ``_account_hive`` for ``orphans``)."""
+    if args.default:
+        return None
+    if args.property is not None:
+        return _account_property(args.property)
+    return _account_hive(args.hive, orphans)
+
+
+def _account_property(spec: str) -> _Property:
+    """The property named ``spec``, in any case, or exit: one that no apiary
+    hive is in and that has no account entries is refused, as a mistyped
+    name would get an account that nothing uses.
+    """
+    name = spec.casefold()
+    known = {org for orgs in _apiary_orgs().values() for org in orgs}
+    if name in known or _Property(name) in _load_accounts():
+        return _Property(name)
+    _account_error(f'No hive in the apiary has repos in an org named {spec}',
+                   f'Properties: {", ".join(sorted(known)) or "none"}')
 
 
 def _apiary_login(args: argparse.Namespace) -> None:
-    """Log a hive, or the apiary default, in to its own account, and record
-    it once confirmed."""
+    """Log a hive, a property or the apiary default in to its own account,
+    and record it once confirmed."""
     cli = _AGENT_CLIS[args.cli]
     owner = _account_owner(args)
     _require_agent_cli(cli)
@@ -2814,7 +2936,8 @@ def _apiary_login(args: argparse.Namespace) -> None:
 
 
 def _apiary_use(args: argparse.Namespace) -> None:
-    """Make a hive, or the apiary default, use another hive's account."""
+    """Make a hive, a property or the apiary default use another hive's
+    account."""
     cli = args.cli
     other = _account_hive(args.other)
     owner = _account_owner(args)
@@ -2846,8 +2969,8 @@ def _apiary_use(args: argparse.Namespace) -> None:
 
 
 def _apiary_logout(args: argparse.Namespace) -> None:
-    """Drop the account of a hive, or of the apiary default: log its own home
-    out, or forget a ``use``.
+    """Drop the account of a hive, a property or the apiary default: log its
+    own home out, or forget a ``use``.
 
     A path that is no longer in the apiary but still has accounts counts.
     """
@@ -2857,14 +2980,14 @@ def _apiary_logout(args: argparse.Namespace) -> None:
     entry = _load_accounts().get(_owner_key(owner), {}).get(cli.name)
     if entry is None:
         _account_error(f'{shown} has no {cli.name} account'
-                       + ('' if owner is None else ' of its own'))
-    if owner is not None:
+                       + (' of its own' if isinstance(owner, Path) else ''))
+    if isinstance(owner, Path):
         _refuse_if_borrowed(owner, cli.name)
     if 'use' in entry:
         _set_account(owner, cli.name, None)
         print(f'{CHECK()} {shown} no longer uses the '
               f'{cli.name} account of {entry["use"]}')
-        _say_if_on_default(owner, cli.name)
+        _say_what_it_now_uses(owner, cli.name)
         return
     home = Path(entry['home']).expanduser()
     if home.is_dir():
@@ -2877,13 +3000,23 @@ def _apiary_logout(args: argparse.Namespace) -> None:
     _set_account(owner, cli.name, None)
     print(f'{CHECK()} {shown} logged out of {cli.name}')
     print(f'  Its session history stays in {entry["home"]}')
-    _say_if_on_default(owner, cli.name)
+    _say_what_it_now_uses(owner, cli.name)
 
 
-def _say_if_on_default(owner: Path | None, cli: str) -> None:
-    """After a hive's account is dropped: say if it now has the default's."""
-    if owner is not None and cli in _load_accounts().get(None, {}):
-        print(f'  It now uses the apiary default {cli} account')
+def _say_what_it_now_uses(owner: Path | _Property | None, cli: str) -> None:
+    """After an owner's account is dropped: say whose its hives now have, if
+    a property's or the default's."""
+    if owner is None:
+        return
+    chain, home = _account_chain(owner, cli)
+    if home is None or len(chain) < 2:
+        return
+    whose = (f'the apiary default {cli} account' if chain[1] is None
+             else f'the {cli} account of {_owner_shown(chain[1])}')
+    if isinstance(owner, _Property):
+        print(f'  Its hives without one of their own now use {whose}')
+    else:
+        print(f'  It now uses {whose}')
 
 
 def _refuse_if_borrowed(hive: Path, cli: str) -> None:
@@ -2900,6 +3033,9 @@ def _borrowed_refusal(hive: Path, cli: str,
     if borrowers:
         return (f'The {cli} account of {_display_path(hive)} is used by:',
                 *(_owner_shown(b) for b in borrowers),
+                *(f"Drop {_owner_shown(b)}'s use first: hive apiary logout "
+                  f'{cli} {_owner_option(b)}'
+                  for b in borrowers if isinstance(b, _Property)),
                 *([f'Drop the default\'s use first: hive apiary logout {cli} '
                    '--default'] if None in borrowers else []))
     return None
@@ -3047,21 +3183,23 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
     finally:
         spinner.stop()
 
-    def shown(owner: Path | None) -> str:
-        if owner is None:
+    def shown(owner: Path | _Property | None) -> str:
+        if not isinstance(owner, Path):
             return _owner_shown(owner)
         return _display_path(by_path.get(owner, owner))
 
     def heading(hive: Path, name: str) -> _AccountHeading:
-        entry = (accounts.get(hive, {}).get(name)
-                 or accounts.get(None, {}).get(name))   # the default's
-        if entry is None:
-            return _AccountHeading(_NO_ACCOUNT, 'none')
-        chain, home = _account_chain(hive, name)
+        chain, home = _account_chain(hive, name,
+                                     _hive_orgs(hive, urls[hive].result()))
         if home is None:
+            if len(chain) == 1 and name not in accounts.get(hive, {}):
+                return _AccountHeading(
+                    _NO_ACCOUNT, 'none: repos in more than one org')
+            if chain[-1] is None:   # and the default has no entry
+                return _AccountHeading(_NO_ACCOUNT, 'none')
             return _AccountHeading(
                 _UNNAMED_LOGIN,
-                f'uses {entry["use"]}, which has no account', state=False)
+                f'uses {shown(chain[-1])}, which has no account', state=False)
         owner = chain[-1]
         state, detail, named = checks[owner, name].result()
         if named:
@@ -3123,10 +3261,22 @@ def _launch_agent(cli_name: str, agent_args: list[str]) -> None:
     chain, home = _account_chain(hive, cli_name)
     owner = chain[-1]
     if home is None:
-        if chain == [hive.resolve(), None]:   # none of its own, no default
+        if chain == [hive.resolve()] and cli_name not in _load_accounts().get(
+                hive.resolve(), {}):   # which property's is unknown
+            _account_error(
+                f'No {cli_name} account for {_display_path(hive)}',
+                'Its repos are in more than one org, '
+                f'{", ".join(_hive_orgs(hive))}, and the property of one '
+                f'has a {cli_name} account: which one is meant is unknown',
+                *_login_hint(cli_name, hive))
+        if chain == [hive.resolve(), None]:   # none of its own, no other
+            orgs = _hive_orgs(hive)
             _account_error(
                 f'No {cli_name} account for {_display_path(hive)}',
                 *_login_hint(cli_name, hive),
+                *([f"Or set its property's:    hive apiary login {cli_name} "
+                   f'{_owner_option(_Property(orgs[0]))}']
+                  if len(orgs) == 1 else []),
                 f'Or set the default:       hive apiary login {cli_name} '
                 '--default')
         _account_error(
@@ -6217,8 +6367,8 @@ def main():
              'refused. Repeat the option to add more.')
     apiary_login = apiary_sub.add_parser(
         'login', help='Log a hive in to its own claude or codex account',
-        usage='%(prog)s [-h] [--hive HIVE | --default] {claude,codex} '
-              '[-- LOGIN_ARG ...]',
+        usage='%(prog)s [-h] [--hive HIVE | --property NAME | --default] '
+              '{claude,codex} [-- LOGIN_ARG ...]',
         epilog="LOGIN_ARGs go to the CLI's own login command.")
     apiary_use = apiary_sub.add_parser(
         'use', help="Use another hive's claude or codex account")
@@ -6230,9 +6380,13 @@ def main():
         owner.add_argument(
             '--hive', help='Hive name or path (default: detect from cwd)')
         owner.add_argument(
+            '--property', metavar='NAME',
+            help="A property's account: the hives whose repos are in the "
+                 'forge org NAME use it, if without one of their own')
+        owner.add_argument(
             '--default', action='store_true',
             help="The apiary's default account, which every hive without one "
-                 'of its own uses')
+                 "of its own or its property's uses")
     apiary_use.add_argument(
         'other', help='Name or path of the hive whose account to use')
 
