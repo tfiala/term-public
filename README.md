@@ -580,8 +580,8 @@ numeric suffix order (`wg-2` before `wg-10`).
 ## Moving and cleaning up hives
 
 ```bash
-hive apiary move ~/src/acme/gh/infra ~/src/acme/infra  # move a hive, keeping its accounts
-hive apiary cleanup --dry-run   # which hives are gone from disk, changing nothing
+hive apiary move ~/src/acme/gh/infra ~/src/acme/infra  # keeps its accounts
+hive apiary cleanup --dry-run   # which hives are gone from disk; changes nothing
 hive apiary cleanup             # take them out of the apiary
 ```
 
@@ -594,9 +594,9 @@ updates the apiary and repairs worktrees without moving anything; that is also
 how to finish a move whose config write failed. It refuses while the hive has
 tmux sessions open. Afterwards it runs `git worktree repair` in each repo,
 `.local/` clones included, naming the worktrees that moved with it, so
-worktrees inside the hive and outside it keep working. claude keeps session history and auto memory by the repo's path, so
-`claude --resume` at the new path does not list sessions started at the old
-one.
+worktrees inside the hive and outside it keep working. claude keeps session
+history and auto memory by the repo's path, so `claude --resume` at the new
+path does not list sessions started at the old one.
 
 `hive apiary cleanup` removes the hives whose directories are gone, and their
 use of other hives' accounts. Like `remove`, it keeps a hive that holds a login
