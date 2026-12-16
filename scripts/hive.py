@@ -16,7 +16,9 @@ Subcommands:
   local        Manage local repo checkouts in .local/
     clone      Clone a repo into .local/ (org/repo format)
     pull       Pull all repos in .local/
-  apiary       Manage the apiary (list/add/remove hives)
+  apiary       Manage the apiary (list/add/remove/move hives)
+    cleanup    Remove the hives whose directories are gone [--dry-run]
+    move       Move a hive's directory, keeping its place and accounts
     accounts   Show the claude and codex accounts, and the repos on each
                [--group NAME[,NAME...]]
     login      Log a hive in to its own claude or codex account
@@ -60,6 +62,8 @@ Examples:
   hive.py apiary list
   hive.py apiary add ~/src/flow
   hive.py apiary remove ~/src/flow
+  hive.py apiary cleanup --dry-run
+  hive.py apiary move ~/src/flow ~/src/acme/flow
   hive.py apiary accounts --group github
   hive.py apiary login claude
   hive.py apiary use codex flow
@@ -86,6 +90,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
+from stat import S_ISDIR
 from urllib.parse import urlparse, urlunparse
 
 
@@ -477,10 +482,16 @@ def _update_apiary_data(key: str, change) -> None:
     """Replace one top-level key of the apiary config with ``change()``,
     called under the lock. Readers see the old file or the new one.
     """
+    _rewrite_apiary(lambda data: {**data, key: change()})
+
+
+def _rewrite_apiary(change) -> None:
+    """Replace the apiary config with ``change(data)``, given the config as
+    it is under the lock. Readers see the old file or the new one.
+    """
     try:
         with _apiary_lock():
-            data = _read_apiary_data() or {}
-            data[key] = change()
+            data = change(_read_apiary_data() or {})
             target = _APIARY_CONFIG.resolve()   # keep a symlinked config
             temporary = target.with_name(f'.{target.name}.{os.getpid()}')
             try:
@@ -494,6 +505,18 @@ def _update_apiary_data(key: str, change) -> None:
         print(f'{CROSS()} Cannot write {_APIARY_CONFIG}: {exc.strerror}',
               file=sys.stderr)
         sys.exit(1)
+
+
+def _hive_gone(hive: Path) -> bool | None:
+    """True if nothing is at ``hive`` any more, or something that is not a
+    directory. None if that cannot be told, such as without permission.
+    """
+    try:
+        return not S_ISDIR(os.stat(hive).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return None
 
 
 def _display_path(path: Path) -> str:
@@ -2029,9 +2052,10 @@ def cmd_apiary(args: argparse.Namespace) -> None:
     """Execute the apiary subcommand."""
     action = args.apiary_action
 
-    if action in ('accounts', 'login', 'use', 'logout'):
+    if action in ('accounts', 'login', 'use', 'logout', 'cleanup', 'move'):
         {'accounts': _apiary_accounts, 'login': _apiary_login,
-         'use': _apiary_use, 'logout': _apiary_logout}[action](args)
+         'use': _apiary_use, 'logout': _apiary_logout,
+         'cleanup': _apiary_cleanup, 'move': _apiary_move}[action](args)
         return
 
     if action == 'list':
@@ -2041,10 +2065,12 @@ def cmd_apiary(args: argparse.Namespace) -> None:
             return
         for h in hives:
             display = _display_path(h)
-            if h.is_dir():
+            gone = _hive_gone(h)
+            if gone is False:
                 print(f'  {CHECK()} {display}')
             else:
-                print(f'  {CROSS()} {display} {C.dim("(not found)")}')
+                why = 'not found' if gone else 'cannot be checked'
+                print(f'  {CROSS()} {display} {C.dim(f"({why})")}')
 
     elif action == 'add':
         path = Path(args.path).resolve() if args.path else Path.cwd().resolve()
@@ -2052,22 +2078,10 @@ def cmd_apiary(args: argparse.Namespace) -> None:
             print(f'{CROSS()} Not a directory: {path}', file=sys.stderr)
             sys.exit(1)
         hives = _load_apiary() or []
-        for h in hives:
-            resolved_h = h.resolve()
-            if path == resolved_h:
-                print(f'{CROSS()} Already in apiary: {_display_path(path)}',
-                      file=sys.stderr)
-                sys.exit(1)
-            if resolved_h in path.parents:
-                print(f'{CROSS()} Overlaps existing hive {_display_path(h)} '
-                      f'(parent of {_display_path(path)})',
-                      file=sys.stderr)
-                sys.exit(1)
-            if path in resolved_h.parents:
-                print(f'{CROSS()} Overlaps existing hive {_display_path(h)} '
-                      f'(child of {_display_path(path)})',
-                      file=sys.stderr)
-                sys.exit(1)
+        overlap = _hive_overlap(path, hives)
+        if overlap:
+            print(f'{CROSS()} {overlap}', file=sys.stderr)
+            sys.exit(1)
         hives.append(path)
         _save_apiary(hives)
         print(f'{CHECK()} Added {_display_path(path)}')
@@ -2079,14 +2093,243 @@ def cmd_apiary(args: argparse.Namespace) -> None:
             print(f'{CROSS()} No apiary config found at {_APIARY_CONFIG}',
                   file=sys.stderr)
             sys.exit(1)
-        remaining = [h for h in hives if h.resolve() != path]
-        if len(remaining) == len(hives):
+        if all(h.resolve() != path for h in hives):
             print(f'{CROSS()} Not in apiary: {_display_path(path)}',
                   file=sys.stderr)
             sys.exit(1)
-        _release_hive_accounts(path)
-        _save_apiary(remaining)
+        refusal = _leaving_refusal(path)
+        if refusal:
+            _account_error(*refusal)
+        _forget_hives([path])
         print(f'{CHECK()} Removed {_display_path(path)}')
+
+
+def _hive_overlap(path: Path, hives: list[Path]) -> str | None:
+    """Why ``path`` (resolved) cannot join ``hives``, or None if it can."""
+    for h in hives:
+        resolved_h = h.resolve()
+        if path == resolved_h:
+            return f'Already in apiary: {_display_path(path)}'
+        if resolved_h in path.parents:
+            return (f'Overlaps existing hive {_display_path(h)} '
+                    f'(parent of {_display_path(path)})')
+        if path in resolved_h.parents:
+            return (f'Overlaps existing hive {_display_path(h)} '
+                    f'(child of {_display_path(path)})')
+    return None
+
+
+def _forget_hives(hives: list[Path]) -> None:
+    """Take ``hives`` out of the apiary with their account entries, in one
+    write. Check ``_leaving_refusal`` first: nothing else may depend on them.
+    """
+    gone = {h.resolve() for h in hives}
+
+    def change(data: dict) -> dict:
+        data['hives'] = [_storable_path(h) for h in _load_apiary() or []
+                         if h.resolve() not in gone]
+        accounts = _load_accounts()
+        if gone & accounts.keys():
+            data['accounts'] = {_storable_path(h): entries
+                                for h, entries in accounts.items()
+                                if h not in gone and entries}
+        return data
+    _rewrite_apiary(change)
+
+
+def _apiary_cleanup(args: argparse.Namespace) -> None:
+    """Take the hives whose directories are gone out of the apiary.
+
+    One that still holds a login, or lends its account, is kept with the
+    reason, as ``remove`` would refuse it. Exits 1 if any gone or
+    uncheckable hive is kept, under ``--dry-run`` too.
+    """
+    hives = _load_apiary()
+    if not hives:
+        print(f'No hives configured in {_APIARY_CONFIG}')
+        return
+    dry_run = args.dry_run
+    gone: dict[Path, Path] = {}       # resolved -> as configured
+    unchecked: list[Path] = []
+    for h in hives:
+        state = _hive_gone(h)
+        if state:
+            gone.setdefault(h.resolve(), h)
+        elif state is None:
+            unchecked.append(h)
+    # A hive lent only to hives that leave too leaves with them.
+    leaving: frozenset[Path] = frozenset()
+    while True:
+        refusals = {h: _leaving_refusal(h, leaving) for h in gone.values()}
+        removable = [h for h, refusal in refusals.items() if refusal is None]
+        if {h.resolve() for h in removable} == leaving:
+            break
+        leaving = frozenset(h.resolve() for h in removable)
+    if removable and not dry_run:
+        _forget_hives(removable)
+
+    for h in removable:
+        print(f'{CHECK()} {"Would remove" if dry_run else "Removed"} '
+              f'{_display_path(h)} {C.dim("(not found)")}')
+    kept = 0
+    for h, refusal in refusals.items():
+        if refusal:
+            kept += 1
+            print(f'{CROSS()} {"Would keep" if dry_run else "Kept"} '
+                  f'{_display_path(h)} {C.dim("(not found)")}')
+            for line in refusal:
+                print(f'    {line}')
+    for h in unchecked:
+        kept += 1
+        print(f'{CROSS()} {"Would keep" if dry_run else "Kept"} '
+              f'{_display_path(h)} {C.dim("(cannot be checked)")}')
+    if not gone and not unchecked:
+        print('Nothing to clean up: every hive is present')
+    elif dry_run:
+        print(C.dim('Dry run: nothing was changed'))
+    if kept:
+        sys.exit(1)
+
+
+def _apiary_move(args: argparse.Namespace) -> None:
+    """Move a hive's directory to a new path, and the apiary's record of it:
+    its place in the list, its accounts, and other hives' use of them.
+
+    If the directory was already moved by hand, only the record moves.
+    """
+    hive = _account_hive(args.move_hive)
+    old = hive.resolve()
+    new = Path(os.path.expanduser(args.move_to)).resolve()
+    shown_old, shown_new = _display_path(hive), _display_path(new)
+    if new == old:
+        _account_error(f'{shown_old} is already there')
+    if old in new.parents:
+        _account_error(f'Cannot move {shown_old} into itself')
+    overlap = _hive_overlap(
+        new, [h for h in _load_apiary() or [] if h.resolve() != old])
+    if overlap:
+        _account_error(overlap)
+    orphaned = sorted(_load_accounts().get(new, {}))
+    if orphaned:
+        drop = [f'hive apiary logout {cli} {_hive_option(new)}'
+                for cli in orphaned]
+        _account_error(f'The apiary still has {" and ".join(orphaned)} '
+                       f'accounts for {shown_new}',
+                       *([f'Drop them first: {drop[0]}'] if len(drop) == 1
+                         else ['Drop them first:', *(f'  {d}' for d in drop)]))
+    gone = _hive_gone(hive)
+    if gone is None:
+        _account_error(f'Cannot check {shown_old}')
+    if gone:
+        if not new.is_dir():
+            _account_error(f'Neither {shown_old} nor {shown_new} is a '
+                           'directory')
+        worktrees = _inner_worktrees(new, old)
+        moved = False
+    else:
+        if os.path.lexists(new):
+            _account_error(f'Already exists: {shown_new}')
+        if not new.parent.is_dir():
+            _account_error(f'Not a directory: {_display_path(new.parent)}')
+        sessions = (_sessions_of_hive(old, _tmux_sessions())
+                    if _tmux_available() else [])
+        if sessions:
+            _account_error(f'{shown_old} has tmux sessions open: '
+                           f'{", ".join(sessions)}',
+                           f'Close them first: hive tmux kill '
+                           f'{_shell_path(hive)}')
+        worktrees = _inner_worktrees(old, old)
+        try:
+            os.rename(old, new)
+        except OSError as exc:
+            _account_error(f'Cannot move {shown_old}: {exc.strerror}')
+        moved = True
+    try:
+        _rehome_hive(old, new)
+    except SystemExit:
+        if moved:
+            print(f'  {shown_old} is at {shown_new} now, but the apiary '
+                  'still has it at the old path. Run the same move again '
+                  'to update it.', file=sys.stderr)
+        raise
+    if moved:
+        print(f'{CHECK()} Moved {shown_old} to {shown_new}')
+    else:
+        print(f'{CHECK()} {shown_old} was already moved: the apiary now has '
+              f'it at {shown_new}')
+    clis = sorted(_load_accounts().get(new, {}))
+    if clis:
+        print(f'  Its {" and ".join(clis)} account entries moved with it')
+    if not _repair_worktrees(new, worktrees):
+        sys.exit(1)
+
+
+def _inner_worktrees(hive: Path, was: Path) -> dict[Path, list[Path]]:
+    """Each repo in ``hive`` (its .local/ clones too), by path relative to
+    it, with the linked worktrees that git records for the repo under
+    ``was``, where the hive was: relative to that, and there in ``hive``.
+
+    git records worktrees by absolute path, so those that move with the hive
+    must be named to ``git worktree repair`` at their new paths. Read before
+    a move (``hive`` is ``was``), or after one made by hand.
+    """
+    repos = [repo for main, nested in _discover_repos(hive)
+             for repo in (main, *nested)]
+    inner: dict[Path, list[Path]] = {}
+    for repo in repos:
+        listed = _git_out(['worktree', 'list', '--porcelain'], cwd=repo)
+        paths = [Path(line[len('worktree '):]).resolve()
+                 for line in (listed or '').splitlines()
+                 if line.startswith('worktree ')]
+        here = repo.relative_to(hive)
+        inner[here] = [   # the first is the main worktree
+            p.relative_to(was) for p in paths[1:]
+            if was in p.parents and p.relative_to(was) != here
+            and (hive / p.relative_to(was)).is_dir()]
+    # A worktree whose main repo moves with it is repaired from that repo.
+    linked = {w for worktrees in inner.values() for w in worktrees}
+    return {repo: worktrees for repo, worktrees in inner.items()
+            if repo not in linked}
+
+
+def _repair_worktrees(hive: Path, inner: dict[Path, list[Path]]) -> bool:
+    """Reconnect the moved repos of ``hive`` with their worktrees, inside it
+    and out. False, having said so, if git could not."""
+    repaired = True
+    for repo, worktrees in inner.items():
+        r = subprocess.run(['git', '-C', str(hive / repo), 'worktree',
+                            'repair', *(str(hive / w) for w in worktrees)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            repaired = False
+            print(f'  {CROSS()} git worktree repair failed in {repo}: '
+                  f'{r.stderr.strip()}', file=sys.stderr)
+    return repaired
+
+
+def _rehome_hive(old: Path, new: Path) -> None:
+    """Point the apiary's record of hive ``old`` at ``new`` (both resolved),
+    in one write: its place in the list, its account entries, and every
+    ``use`` of its account.
+    """
+    def moved(path: Path) -> Path:
+        return new if path.resolve() == old else path
+
+    def change(data: dict) -> dict:
+        data['hives'] = [_storable_path(moved(h))
+                         for h in _load_apiary() or []]
+        accounts = _load_accounts()
+        if accounts:
+            data['accounts'] = {
+                _storable_path(moved(h)): {
+                    cli: ({'use': _storable_path(new)}
+                          if 'use' in entry and Path(
+                              entry['use']).expanduser().resolve() == old
+                          else entry)
+                    for cli, entry in entries.items()}
+                for h, entries in accounts.items() if entries}
+        return data
+    _rewrite_apiary(change)
 
 
 # --- Apiary accounts (claude / codex logins) ----------------------------------
@@ -2249,15 +2492,25 @@ def _account_borrowers(hive: Path, cli: str) -> list[Path]:
 def _new_account_home(hive: Path, cli: str) -> str:
     """Storable path of the login home for a hive's own account.
 
-    Leaf name plus path hash: hives may share a leaf name.
+    Leaf name plus path hash: hives may share a leaf name. A moved hive
+    keeps its home, so a hive later at its old path would get the same
+    name: one another hive's homes are in gets a number after it.
     """
     resolved = hive.resolve()
     digest = hashlib.sha256(str(resolved).encode()).hexdigest()[:12]
-    return _storable_path(_APIARY_CONFIG.parent / 'accounts'
-                          / f'{resolved.name}-{digest}' / cli)
+    taken = {Path(entry['home']).expanduser().resolve().parent
+             for owner, entries in _load_accounts().items()
+             if owner != resolved
+             for entry in entries.values() if 'home' in entry}
+    accounts = (_APIARY_CONFIG.parent / 'accounts').resolve()
+    name, number = f'{resolved.name}-{digest}', 1
+    while accounts / name in taken:
+        number += 1
+        name = f'{resolved.name}-{digest}-{number}'
+    return _storable_path(accounts / name / cli)
 
 
-def _account_hive(spec: str | None) -> Path:
+def _account_hive(spec: str | None, orphans: bool = False) -> Path:
     """The apiary hive an account command acts on, or exit with the reason.
 
     ``spec`` is a path (starting with ``/``, ``~`` or ``.``), or the last
@@ -2279,6 +2532,9 @@ def _account_hive(spec: str | None) -> Path:
         parts = Path(spec).parts
         matches = [h for h in hives
                    if parts and h.resolve().parts[-len(parts):] == parts]
+    if (not matches and orphans and spec.startswith(('/', '~', '.'))
+            and path in _load_accounts()):
+        return path   # account entries of a path no longer in the apiary
     if not matches:
         _account_error(f'Not in the apiary: {spec}')
     if len(matches) > 1:
@@ -2436,9 +2692,14 @@ def _link_shared_config(cli: _AgentCli, home: Path) -> None:
 
 def _hive_option(hive: Path) -> str:
     """``--hive`` naming ``hive``, quoted for pasting into a shell."""
-    shown = _display_path(hive)
-    return '--hive ' + (f'~/{shlex.quote(shown[2:])}'
-                        if shown.startswith('~/') else shlex.quote(shown))
+    return f'--hive {_shell_path(hive)}'
+
+
+def _shell_path(path: Path) -> str:
+    """``path`` as shown, quoted for pasting into a shell."""
+    shown = _display_path(path)
+    return (f'~/{shlex.quote(shown[2:])}' if shown.startswith('~/')
+            else shlex.quote(shown))
 
 
 def _login_hint(cli: str, hive: Path) -> tuple[str, ...]:
@@ -2512,9 +2773,12 @@ def _apiary_use(args: argparse.Namespace) -> None:
 
 
 def _apiary_logout(args: argparse.Namespace) -> None:
-    """Drop a hive's account: log its own home out, or forget a ``use``."""
+    """Drop a hive's account: log its own home out, or forget a ``use``.
+
+    A path that is no longer in the apiary but still has accounts counts.
+    """
     cli = _AGENT_CLIS[args.cli]
-    hive = _account_hive(args.hive)
+    hive = _account_hive(args.hive, orphans=True)
     entry = _load_accounts().get(hive.resolve(), {}).get(cli.name)
     if entry is None:
         _account_error(f'{_display_path(hive)} has no {cli.name} account')
@@ -2538,27 +2802,38 @@ def _apiary_logout(args: argparse.Namespace) -> None:
 
 
 def _refuse_if_borrowed(hive: Path, cli: str) -> None:
-    borrowers = _account_borrowers(hive, cli)
+    refusal = _borrowed_refusal(hive, cli)
+    if refusal:
+        _account_error(*refusal)
+
+
+def _borrowed_refusal(hive: Path, cli: str,
+                      leaving: frozenset[Path] = frozenset()
+                      ) -> tuple[str, ...] | None:
+    borrowers = [b for b in _account_borrowers(hive, cli)
+                 if b not in leaving]
     if borrowers:
-        _account_error(f'Other hives use the {cli} account of '
-                       f'{_display_path(hive)}:',
-                       *(_display_path(b) for b in borrowers))
+        return (f'Other hives use the {cli} account of {_display_path(hive)}:',
+                *(_display_path(b) for b in borrowers))
+    return None
 
 
-def _release_hive_accounts(hive: Path) -> None:
-    """Before a hive leaves the apiary: forget its ``use`` links, and refuse
-    while it holds a login or lends one, which nothing would list any more.
+def _leaving_refusal(hive: Path, leaving: frozenset[Path] = frozenset()
+                     ) -> tuple[str, ...] | None:
+    """Why ``hive`` cannot leave the apiary yet, or None if it can: it holds
+    a login or lends one, which nothing would list any more. Its ``use``
+    links may go with it, and so may borrowers in ``leaving`` (resolved),
+    which leave with it.
     """
-    entries = _load_accounts().get(hive.resolve(), {})
-    for cli in entries:
-        _refuse_if_borrowed(hive, cli)
-        if 'home' in entries[cli]:
-            _account_error(
-                f'{_display_path(hive)} has a {cli} login',
-                f'Drop it first: hive apiary logout {cli} '
-                f'{_hive_option(hive)}')
-    for cli in entries:
-        _set_account(hive, cli, None)
+    for cli, entry in _load_accounts().get(hive.resolve(), {}).items():
+        refusal = _borrowed_refusal(hive, cli, leaving)
+        if refusal:
+            return refusal
+        if 'home' in entry:
+            return (f'{_display_path(hive)} has a {cli} login',
+                    f'Drop it first: hive apiary logout {cli} '
+                    f'{_hive_option(hive)}')
+    return None
 
 
 # `hive apiary accounts` lists repos under the forge they are on, when
@@ -5814,7 +6089,8 @@ def main():
 
     apiary_parser = sub.add_parser(
         'apiary',
-        help='Manage the apiary (list/add/remove hives, and their accounts)',
+        help='Manage the apiary (list/add/remove/move hives, and their '
+             'accounts)',
     )
     apiary_sub = apiary_parser.add_subparsers(dest='apiary_action', required=True)
     apiary_sub.add_parser('list', help='List configured hives')
@@ -5822,6 +6098,22 @@ def main():
     apiary_add.add_argument('path', nargs='?', help='Path to add (default: cwd)')
     apiary_rm = apiary_sub.add_parser('remove', help='Remove a hive from the apiary')
     apiary_rm.add_argument('path', nargs='?', help='Path to remove (default: cwd)')
+    apiary_cleanup = apiary_sub.add_parser(
+        'cleanup', help='Remove the hives whose directories are gone')
+    apiary_cleanup.add_argument(
+        '--dry-run', action='store_true',
+        help='Show what would be removed, and change nothing')
+    apiary_move = apiary_sub.add_parser(
+        'move',
+        help="Move a hive's directory, keeping its place and accounts in the "
+             'apiary')
+    # dest must not be 'hive': that is the account commands' --hive.
+    apiary_move.add_argument(
+        'move_hive', metavar='HIVE', help='Name or path of the hive to move')
+    apiary_move.add_argument(
+        'move_to', metavar='NEW',
+        help='Its new path, which must not exist yet. If the directory was '
+             'already moved there by hand, only the apiary is updated.')
     apiary_accounts = apiary_sub.add_parser(
         'accounts',
         help='Show the claude and codex accounts, and the repos on each')
