@@ -2508,8 +2508,9 @@ def _set_account(owner: Path | None, cli: str,
 def _account_chain(owner: Path | None, cli: str
                    ) -> tuple[list[Path | None], Path | None]:
     """Follow ``use`` links from ``owner``: the owners visited, and the home
-    the last one logs in to. A hive with no account of its own goes on to the
-    apiary default. The home is None if there is no account, or on a loop.
+    the last one logs in to. ``owner``, if a hive with no account of its own,
+    goes on to the apiary default. The home is None if there is no account,
+    or on a loop.
     """
     accounts = _load_accounts()
     chain: list[Path | None] = []
@@ -2518,7 +2519,9 @@ def _account_chain(owner: Path | None, cli: str
         chain.append(current)
         entry = accounts.get(current, {}).get(cli)
         if entry is None:
-            if current is None:
+            # Only the hive it starts at: a `use` of a hive without an
+            # account of its own is broken, not the default's.
+            if current is None or len(chain) > 1:
                 return chain, None
             current = None
         elif 'home' in entry:
@@ -2861,6 +2864,7 @@ def _apiary_logout(args: argparse.Namespace) -> None:
         _set_account(owner, cli.name, None)
         print(f'{CHECK()} {shown} no longer uses the '
               f'{cli.name} account of {entry["use"]}')
+        _say_if_on_default(owner, cli.name)
         return
     home = Path(entry['home']).expanduser()
     if home.is_dir():
@@ -2873,6 +2877,13 @@ def _apiary_logout(args: argparse.Namespace) -> None:
     _set_account(owner, cli.name, None)
     print(f'{CHECK()} {shown} logged out of {cli.name}')
     print(f'  Its session history stays in {entry["home"]}')
+    _say_if_on_default(owner, cli.name)
+
+
+def _say_if_on_default(owner: Path | None, cli: str) -> None:
+    """After a hive's account is dropped: say if it now has the default's."""
+    if owner is not None and cli in _load_accounts().get(None, {}):
+        print(f'  It now uses the apiary default {cli} account')
 
 
 def _refuse_if_borrowed(hive: Path, cli: str) -> None:
@@ -2888,7 +2899,9 @@ def _borrowed_refusal(hive: Path, cli: str,
                  if b not in leaving]
     if borrowers:
         return (f'The {cli} account of {_display_path(hive)} is used by:',
-                *(_owner_shown(b) for b in borrowers))
+                *(_owner_shown(b) for b in borrowers),
+                *([f'Drop the default\'s use first: hive apiary logout {cli} '
+                   '--default'] if None in borrowers else []))
     return None
 
 

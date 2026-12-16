@@ -1206,7 +1206,9 @@ class TestDefaultAccount:
         world.ok('apiary', 'login', 'claude', '--hive', 'solo')
         world.ok('apiary', 'use', 'claude', 'solo', '--default')
         used_by = ('The claude account of ~/src/solo is used by:\n'
-                   '  the apiary default\n')
+                   '  the apiary default\n'
+                   "  Drop the default's use first: hive apiary logout "
+                   'claude --default\n')
         assert used_by in world.refused('apiary', 'logout', 'claude',
                                         '--hive', 'solo')
         assert used_by in world.refused('apiary', 'remove',
@@ -1215,6 +1217,42 @@ class TestDefaultAccount:
         r = world.run('apiary', 'cleanup', cwd=world.home)
         assert r.returncode == 1 and 'the apiary default' in r.stdout
         assert '~/src/solo' in world.data()['hives']
+
+    def test_a_hive_and_the_default_borrowing_one_hive(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        world.ok('apiary', 'use', 'claude', 'solo')
+        world.ok('apiary', 'use', 'claude', 'solo', '--default')
+        err = world.refused('apiary', 'logout', 'claude', '--hive', 'solo')
+        assert err.splitlines()[1:3] == ['  ~/src/acme/infra',
+                                         '  the apiary default']
+        assert 'Traceback' not in world.run(
+            'apiary', 'remove', str(world.hives['solo'])).stderr
+
+    def test_a_broken_use_does_not_go_on_to_the_default(self, world):
+        # acme uses solo, which has no account of its own: a hand edit, or
+        # a logout racing a use. Not the default's login, by a detour.
+        world.ok('apiary', 'login', 'claude', '--default')
+        world.write({**world.data(), 'accounts': {
+            '~/src/acme/infra': {'claude': {'use': '~/src/solo'}}}})
+        err = world.refused('claude')
+        assert ('~/src/acme/infra uses the claude account of ~/src/solo, '
+                'which has none') in err
+        assert world.session('claude', cwd=world.hives['globex/infra'])[
+            'home'] == str(self.default_home(world, 'claude'))
+
+    @pytest.mark.parametrize('own', ['login', 'use'])
+    def test_logout_says_the_hive_now_uses_it(self, world, own):
+        world.ok('apiary', 'login', 'codex', '--default')
+        if own == 'login':
+            world.ok('apiary', 'login', 'codex')
+        else:
+            world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+            world.ok('apiary', 'use', 'codex', 'solo')
+        out = world.ok('apiary', 'logout', 'codex')
+        assert out.endswith('  It now uses the apiary default codex account\n')
+        world.ok('apiary', 'logout', 'codex', '--default')
+        world.ok('apiary', 'login', 'codex')
+        assert 'apiary default' not in world.ok('apiary', 'logout', 'codex')
 
     def test_move_carries_its_use_along(self, world):
         world.ok('apiary', 'login', 'codex', '--hive', 'solo')
