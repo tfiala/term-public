@@ -2157,8 +2157,14 @@ def _apiary_cleanup(args: argparse.Namespace) -> None:
             gone.setdefault(h.resolve(), h)
         elif state is None:
             unchecked.append(h)
-    refusals = {h: _leaving_refusal(h) for h in gone.values()}
-    removable = [h for h, refusal in refusals.items() if refusal is None]
+    # A hive lent only to hives that leave too leaves with them.
+    leaving: frozenset[Path] = frozenset()
+    while True:
+        refusals = {h: _leaving_refusal(h, leaving) for h in gone.values()}
+        removable = [h for h, refusal in refusals.items() if refusal is None]
+        if {h.resolve() for h in removable} == leaving:
+            break
+        leaving = frozenset(h.resolve() for h in removable)
     if removable and not dry_run:
         _forget_hives(removable)
 
@@ -2203,10 +2209,12 @@ def _apiary_move(args: argparse.Namespace) -> None:
         new, [h for h in _load_apiary() or [] if h.resolve() != old])
     if overlap:
         _account_error(overlap)
-    if new in _load_accounts():
-        _account_error(f'The apiary still has accounts for {shown_new}',
-                       'Drop them first: hive apiary logout <cli> '
-                       f'{_hive_option(new)}')
+    orphaned = sorted(_load_accounts().get(new, {}))
+    if orphaned:
+        _account_error(f'The apiary still has {" and ".join(orphaned)} '
+                       f'accounts for {shown_new}',
+                       *(f'Drop them first: hive apiary logout {cli} '
+                         f'{_hive_option(new)}' for cli in orphaned))
     gone = _hive_gone(hive)
     if gone is None:
         _account_error(f'Cannot check {shown_old}')
@@ -2227,12 +2235,20 @@ def _apiary_move(args: argparse.Namespace) -> None:
                            f'{", ".join(sessions)}',
                            f'Close them first: hive tmux kill '
                            f'{_shell_path(hive)}')
+        worktrees = _inner_worktrees(old)
         try:
             os.rename(old, new)
         except OSError as exc:
             _account_error(f'Cannot move {shown_old}: {exc.strerror}')
         moved = True
-    _rehome_hive(old, new)
+    try:
+        _rehome_hive(old, new)
+    except SystemExit:
+        if moved:
+            print(f'  {shown_old} is at {shown_new} now, but the apiary '
+                  'still has it at the old path. Run the same move again '
+                  'to update it.', file=sys.stderr)
+        raise
     if moved:
         print(f'{CHECK()} Moved {shown_old} to {shown_new}')
     else:
@@ -2241,12 +2257,47 @@ def _apiary_move(args: argparse.Namespace) -> None:
     clis = sorted(_load_accounts().get(new, {}))
     if clis:
         print(f'  Its {" and ".join(clis)} account entries moved with it')
-    for repo, _ in _discover_repos(new):
-        r = subprocess.run(['git', '-C', str(repo), 'worktree', 'repair'],
+    if moved and not _repair_worktrees(new, worktrees):
+        sys.exit(1)
+
+
+def _inner_worktrees(hive: Path) -> dict[Path, list[Path]]:
+    """Each repo in ``hive`` (its .local/ clones too), by path relative to
+    it, with the linked worktrees of the repo that lie inside it.
+
+    Read before a move: git records worktrees by absolute path, so those
+    must be named to ``git worktree repair`` at their new paths.
+    """
+    repos = [repo for main, nested in _discover_repos(hive)
+             for repo in (main, *nested)]
+    inner: dict[Path, list[Path]] = {}
+    for repo in repos:
+        listed = _git_out(['worktree', 'list', '--porcelain'], cwd=repo)
+        paths = [Path(line[len('worktree '):]).resolve()
+                 for line in (listed or '').splitlines()
+                 if line.startswith('worktree ')]
+        inner[repo.relative_to(hive)] = [   # the first is the main worktree
+            p.relative_to(hive) for p in paths[1:]
+            if hive in p.parents and p != repo.resolve() and p.is_dir()]
+    # A worktree whose main repo moves with it is repaired from that repo.
+    linked = {w for worktrees in inner.values() for w in worktrees}
+    return {repo: worktrees for repo, worktrees in inner.items()
+            if repo not in linked}
+
+
+def _repair_worktrees(hive: Path, inner: dict[Path, list[Path]]) -> bool:
+    """Reconnect the moved repos of ``hive`` with their worktrees, inside it
+    and out. False, having said so, if git could not."""
+    repaired = True
+    for repo, worktrees in inner.items():
+        r = subprocess.run(['git', '-C', str(hive / repo), 'worktree',
+                            'repair', *(str(hive / w) for w in worktrees)],
                            capture_output=True, text=True)
         if r.returncode != 0:
-            print(f'  {CROSS()} git worktree repair failed in {repo.name}: '
+            repaired = False
+            print(f'  {CROSS()} git worktree repair failed in {repo}: '
                   f'{r.stderr.strip()}', file=sys.stderr)
+    return repaired
 
 
 def _rehome_hive(old: Path, new: Path) -> None:
@@ -2434,15 +2485,25 @@ def _account_borrowers(hive: Path, cli: str) -> list[Path]:
 def _new_account_home(hive: Path, cli: str) -> str:
     """Storable path of the login home for a hive's own account.
 
-    Leaf name plus path hash: hives may share a leaf name.
+    Leaf name plus path hash: hives may share a leaf name. A moved hive
+    keeps its home, so a hive later at its old path would get the same
+    name: one another hive's homes are in gets a number after it.
     """
     resolved = hive.resolve()
     digest = hashlib.sha256(str(resolved).encode()).hexdigest()[:12]
-    return _storable_path(_APIARY_CONFIG.parent / 'accounts'
-                          / f'{resolved.name}-{digest}' / cli)
+    taken = {Path(entry['home']).expanduser().resolve().parent
+             for owner, entries in _load_accounts().items()
+             if owner != resolved
+             for entry in entries.values() if 'home' in entry}
+    accounts = (_APIARY_CONFIG.parent / 'accounts').resolve()
+    name, number = f'{resolved.name}-{digest}', 1
+    while accounts / name in taken:
+        number += 1
+        name = f'{resolved.name}-{digest}-{number}'
+    return _storable_path(accounts / name / cli)
 
 
-def _account_hive(spec: str | None) -> Path:
+def _account_hive(spec: str | None, orphans: bool = False) -> Path:
     """The apiary hive an account command acts on, or exit with the reason.
 
     ``spec`` is a path (starting with ``/``, ``~`` or ``.``), or the last
@@ -2464,6 +2525,9 @@ def _account_hive(spec: str | None) -> Path:
         parts = Path(spec).parts
         matches = [h for h in hives
                    if parts and h.resolve().parts[-len(parts):] == parts]
+    if (not matches and orphans and spec.startswith(('/', '~', '.'))
+            and path in _load_accounts()):
+        return path   # account entries of a path no longer in the apiary
     if not matches:
         _account_error(f'Not in the apiary: {spec}')
     if len(matches) > 1:
@@ -2702,9 +2766,12 @@ def _apiary_use(args: argparse.Namespace) -> None:
 
 
 def _apiary_logout(args: argparse.Namespace) -> None:
-    """Drop a hive's account: log its own home out, or forget a ``use``."""
+    """Drop a hive's account: log its own home out, or forget a ``use``.
+
+    A path that is no longer in the apiary but still has accounts counts.
+    """
     cli = _AGENT_CLIS[args.cli]
-    hive = _account_hive(args.hive)
+    hive = _account_hive(args.hive, orphans=True)
     entry = _load_accounts().get(hive.resolve(), {}).get(cli.name)
     if entry is None:
         _account_error(f'{_display_path(hive)} has no {cli.name} account')
@@ -2733,21 +2800,26 @@ def _refuse_if_borrowed(hive: Path, cli: str) -> None:
         _account_error(*refusal)
 
 
-def _borrowed_refusal(hive: Path, cli: str) -> tuple[str, ...] | None:
-    borrowers = _account_borrowers(hive, cli)
+def _borrowed_refusal(hive: Path, cli: str,
+                      leaving: frozenset[Path] = frozenset()
+                      ) -> tuple[str, ...] | None:
+    borrowers = [b for b in _account_borrowers(hive, cli)
+                 if b not in leaving]
     if borrowers:
         return (f'Other hives use the {cli} account of {_display_path(hive)}:',
                 *(_display_path(b) for b in borrowers))
     return None
 
 
-def _leaving_refusal(hive: Path) -> tuple[str, ...] | None:
+def _leaving_refusal(hive: Path, leaving: frozenset[Path] = frozenset()
+                     ) -> tuple[str, ...] | None:
     """Why ``hive`` cannot leave the apiary yet, or None if it can: it holds
     a login or lends one, which nothing would list any more. Its ``use``
-    links may go with it.
+    links may go with it, and so may borrowers in ``leaving`` (resolved),
+    which leave with it.
     """
     for cli, entry in _load_accounts().get(hive.resolve(), {}).items():
-        refusal = _borrowed_refusal(hive, cli)
+        refusal = _borrowed_refusal(hive, cli, leaving)
         if refusal:
             return refusal
         if 'home' in entry:

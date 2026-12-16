@@ -823,6 +823,18 @@ class TestCleanup:
         assert set(world.accounts()) == {'~/src/solo'}
         assert '~/src/globex/infra' not in world.data()['hives']
 
+    def test_a_chain_of_gone_hives_goes_in_one_run(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        world.ok('apiary', 'use', 'claude', 'solo', '--hive', 'globex/infra')
+        world.ok('apiary', 'use', 'claude', 'globex/infra')
+        shutil.rmtree(world.hives['acme/infra'])
+        shutil.rmtree(world.hives['globex/infra'])
+        dry = world.ok('apiary', 'cleanup', '--dry-run', cwd=world.home)
+        assert 'Would remove ~/src/globex/infra' in dry and 'keep' not in dry
+        world.ok('apiary', 'cleanup', cwd=world.home)
+        assert world.data()['hives'] == ['~/src/solo']
+        assert set(world.accounts()) == {'~/src/solo'}
+
     def test_a_file_where_a_hive_was_is_gone(self, world):
         shutil.rmtree(world.hives['solo'])
         world.hives['solo'].write_text('')
@@ -899,6 +911,32 @@ class TestMove:
             seen = world.session('claude', cwd=hive / 'repo-1')
             assert seen['home'] == str(home)
 
+    def test_other_use_links_are_left_alone(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        world.ok('apiary', 'login', 'claude', '--hive', 'globex/infra')
+        world.ok('apiary', 'use', 'claude', 'solo')
+        world.ok('apiary', 'move', 'globex/infra',
+                 str(world.home / 'src' / 'globex' / 'moved'), cwd=world.home)
+        assert world.accounts()['~/src/acme/infra'] == {
+            'claude': {'use': '~/src/solo'}}
+
+    def test_a_new_hive_at_the_old_path_gets_a_login_of_its_own(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'acme/infra')
+        moved_home = world.account_home('acme/infra', 'claude')
+        world.ok('apiary', 'move', 'acme/infra', str(world.home / 'src' / 'c'),
+                 cwd=world.home)
+        (world.hives['acme/infra'] / 'repo-1').mkdir(parents=True)
+        world.ok('apiary', 'add', str(world.hives['acme/infra']))
+        world.ok('apiary', 'login', 'claude', stdin='the-new-one')
+        new_home = world.account_home('acme/infra', 'claude')
+        assert new_home != moved_home
+        assert new_home.parent.name == moved_home.parent.name + '-2'
+        assert (moved_home / 'logged-in').read_text() == ''
+        world.ok('apiary', 'logout', 'claude')
+        assert (moved_home / 'logged-in').exists()
+        assert (world.session('claude', cwd=world.home / 'src' / 'c')['home']
+                == str(moved_home))
+
     def test_moves_into_a_new_parent_by_path(self, world):
         (world.home / 'src' / 'acme' / 'gh').mkdir()
         new = world.home / 'src' / 'acme' / 'gh' / 'infra'
@@ -936,6 +974,22 @@ class TestMove:
         assert world.config.read_bytes() == before
         assert (world.hives['acme/infra'] / 'repo-1').is_dir()
 
+    def test_a_failed_write_after_the_move_says_how_to_finish(self, world):
+        new = world.home / 'src' / 'other'
+        world.config.parent.chmod(0o500)
+        try:
+            err = world.refused('apiary', 'move', 'solo', str(new),
+                                cwd=world.home)
+        finally:
+            world.config.parent.chmod(0o700)
+        assert 'Cannot write' in err
+        assert ('~/src/solo is at ~/src/other now, but the apiary still has '
+                'it at the old path. Run the same move again') in err
+        assert world.data()['hives'][2] == '~/src/solo'
+        out = world.ok('apiary', 'move', 'solo', str(new), cwd=world.home)
+        assert 'was already moved' in out
+        assert world.data()['hives'][2] == '~/src/other'
+
     def test_refuses_when_neither_path_is_there(self, world):
         shutil.rmtree(world.hives['solo'])
         err = world.refused('apiary', 'move', 'solo',
@@ -949,9 +1003,15 @@ class TestMove:
         before = world.config.read_bytes()
         err = world.refused('apiary', 'move', 'solo', str(new),
                             cwd=world.home)
-        assert 'The apiary still has accounts for ~/src/new' in err
+        assert 'The apiary still has claude accounts for ~/src/new' in err
         assert world.config.read_bytes() == before
         assert world.hives['solo'].is_dir()
+        hint = 'Drop them first: hive apiary logout claude --hive ~/src/new'
+        assert hint in err
+        world.ok('apiary', 'logout', 'claude', '--hive', '~/src/new',
+                 cwd=world.home)
+        world.ok('apiary', 'move', 'solo', str(new), cwd=world.home)
+        assert world.data()['hives'][2] == '~/src/new'
 
     def test_refuses_a_hive_with_tmux_sessions_open(self, world):
         tmux = world.bin / 'tmux'
@@ -966,20 +1026,49 @@ class TestMove:
         world.ok('apiary', 'move', 'solo', str(world.home / 'src' / 'other'),
                  cwd=world.home, FAKE_HIVE_ROOT=str(world.hives['acme/infra']))
 
-    def test_repairs_worktrees_that_point_at_its_repos(self, world, tmp_path):
-        repo = world.hives['solo'] / 'repo-1'
+    def test_a_failed_repair_is_said_and_fails_the_move(self, world):
+        broken = world.hives['solo'] / 'broken'
+        broken.mkdir()
+        (broken / '.git').write_text('gitdir: /nonexistent\n')
+        new = world.home / 'src' / 'other'
+        r = world.run('apiary', 'move', 'solo', str(new), cwd=world.home)
+        assert r.returncode == 1
+        assert 'Moved ~/src/solo to ~/src/other' in r.stdout
+        assert 'git worktree repair failed in broken' in r.stderr
+        assert world.data()['hives'][2] == '~/src/other'
+
+    def test_repairs_worktrees_inside_and_outside(self, world, tmp_path):
         git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com']
-        subprocess.run([*git, 'init', '-q', str(repo)], check=True)
-        subprocess.run([*git, '-C', str(repo), 'commit', '-q',
-                        '--allow-empty', '-m', 'x'], check=True)
-        outside = tmp_path / 'outside'
-        subprocess.run([*git, '-C', str(repo), 'worktree', 'add', '-q',
-                        str(outside)], check=True)
-        world.ok('apiary', 'move', 'solo', str(world.home / 'src' / 'other'),
-                 cwd=world.home)
-        r = subprocess.run(['git', '-C', str(outside), 'status'],
-                           capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr
+
+        def repo_at(path: Path) -> None:
+            subprocess.run([*git, 'init', '-q', str(path)], check=True)
+            subprocess.run([*git, '-C', str(path), 'commit', '-q',
+                            '--allow-empty', '-m', 'x'], check=True)
+
+        def worktree(repo: Path, path: Path) -> None:
+            subprocess.run([*git, '-C', str(repo), 'worktree', 'add', '-q',
+                            '-b', path.name, str(path)], check=True)
+
+        hive_dir = world.hives['solo']
+        repo, clone = hive_dir / 'repo-1', hive_dir / 'repo-1/.local/clone'
+        repo_at(repo)
+        repo_at(clone)
+        worktree(repo, repo / '.claude' / 'worktrees' / 'inner')
+        worktree(repo, hive_dir / 'beside')
+        worktree(repo, tmp_path / 'outside')
+        worktree(clone, tmp_path / 'clone-outside')
+        new = world.home / 'src' / 'other'
+        world.ok('apiary', 'move', 'solo', str(new), cwd=world.home)
+        for path in (new / 'repo-1/.claude/worktrees/inner', new / 'beside',
+                     tmp_path / 'outside', tmp_path / 'clone-outside'):
+            r = subprocess.run(['git', '-C', str(path), 'status'],
+                               capture_output=True, text=True)
+            assert r.returncode == 0, (path, r.stderr)
+        for main in (new / 'repo-1', new / 'repo-1/.local/clone'):
+            listed = subprocess.run(
+                ['git', '-C', str(main), 'worktree', 'list', '--porcelain'],
+                capture_output=True, text=True, check=True).stdout
+            assert 'prunable' not in listed, listed
 
 
 def rows(out: str) -> list[str]:

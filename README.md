@@ -588,18 +588,21 @@ hive apiary cleanup             # take them out of the apiary
 `hive apiary move` renames the hive's directory and updates `apiary.json` in
 one write: its place in the list (and so its tmux color), its claude and codex
 account entries, and other hives' use of its accounts. A login home keeps its
-directory, so the login stays. If the directory was already moved by hand,
-`move` updates only the apiary. It refuses while the hive has tmux sessions
-open, and runs `git worktree repair` in each repo so that worktrees elsewhere
-still find it. claude keeps session history and auto memory by the repo's
-path, so `claude --resume` at the new path does not list sessions started at
-the old one.
+directory, so the login stays, and a hive later made at the old path gets a
+login home of its own. If the directory was already moved by hand, `move`
+updates only the apiary; that is also how to finish a move whose config write
+failed. It refuses while the hive has tmux sessions open. Afterwards it runs
+`git worktree repair` in each repo, `.local/` clones included, naming the
+worktrees that moved with it, so worktrees inside the hive and outside it keep
+working. claude keeps session history and auto memory by the repo's path, so
+`claude --resume` at the new path does not list sessions started at the old
+one.
 
 `hive apiary cleanup` removes the hives whose directories are gone, and their
 use of other hives' accounts. Like `remove`, it keeps a hive that holds a login
-or lends its account to another, and says how to drop it first (`hive apiary
-logout claude --hive ~/src/old`), so that no login is left where nothing lists
-it. It exits 1 if it keeps any, under `--dry-run` too.
+or lends its account to another hive that stays, and says how to drop it first
+(`hive apiary logout claude --hive ~/src/old`), so that no login is left where
+nothing lists it. It exits 1 if it keeps any, under `--dry-run` too.
 
 ## Hive accounts
 
