@@ -9,6 +9,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -755,6 +756,230 @@ FORGES = [
     {'label': 'GitHub', 'url_prefix': 'https://github.com/'},
     {'label': 'GitHub', 'url_prefix': 'git@github.com:'},
 ]
+
+
+class TestCleanup:
+    def test_removes_the_gone_hives_and_keeps_the_rest(self, world):
+        shutil.rmtree(world.hives['solo'])
+        shutil.rmtree(world.hives['globex/infra'])
+        out = world.ok('apiary', 'cleanup', cwd=world.home)
+        assert world.data()['hives'] == ['~/src/acme/infra']
+        assert 'Removed ~/src/solo (not found)' in out
+        assert 'Removed ~/src/globex/infra (not found)' in out
+
+    def test_dry_run_changes_nothing(self, world):
+        shutil.rmtree(world.hives['solo'])
+        before = world.config.read_bytes()
+        out = world.ok('apiary', 'cleanup', '--dry-run', cwd=world.home)
+        assert world.config.read_bytes() == before
+        assert 'Would remove ~/src/solo (not found)' in out
+        assert 'Removed' not in out
+        assert 'Dry run: nothing was changed' in out
+        world.ok('apiary', 'cleanup', cwd=world.home)
+        assert '~/src/solo' not in world.data()['hives']
+
+    def test_dry_run_predicts_what_is_kept(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        shutil.rmtree(world.hives['solo'])
+        before = world.config.read_bytes()
+        r = world.run('apiary', 'cleanup', '--dry-run', cwd=world.home)
+        assert r.returncode == 1
+        assert world.config.read_bytes() == before
+        assert 'Would keep ~/src/solo (not found)' in r.stdout
+        assert 'hive apiary logout claude --hive ~/src/solo' in r.stdout
+
+    def test_keeps_a_gone_hive_that_holds_a_login(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        shutil.rmtree(world.hives['solo'])
+        shutil.rmtree(world.hives['globex/infra'])
+        r = world.run('apiary', 'cleanup', cwd=world.home)
+        assert r.returncode == 1
+        assert world.data()['hives'] == ['~/src/acme/infra', '~/src/solo']
+        assert set(world.accounts()) == {'~/src/solo'}
+        assert 'Kept ~/src/solo (not found)' in r.stdout
+        assert '~/src/solo has a claude login' in r.stdout
+        assert 'hive apiary logout claude --hive ~/src/solo' in r.stdout
+        # Once logged out, the next run removes it.
+        world.ok('apiary', 'logout', 'claude', '--hive', '~/src/solo',
+                 cwd=world.home)
+        world.ok('apiary', 'cleanup', cwd=world.home)
+        assert world.data()['hives'] == ['~/src/acme/infra']
+
+    def test_keeps_a_gone_hive_that_lends_its_account(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'acme/infra')
+        world.ok('apiary', 'use', 'codex', 'acme/infra', '--hive', 'solo')
+        shutil.rmtree(world.hives['acme/infra'])
+        r = world.run('apiary', 'cleanup', cwd=world.home)
+        assert r.returncode == 1
+        assert 'Other hives use the codex account of ~/src/acme/infra:' in (
+            r.stdout)
+        assert '~/src/acme/infra' in world.data()['hives']
+
+    def test_forgets_the_use_links_of_a_removed_hive(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        world.ok('apiary', 'use', 'claude', 'solo', '--hive', 'globex/infra')
+        shutil.rmtree(world.hives['globex/infra'])
+        world.ok('apiary', 'cleanup', cwd=world.home)
+        assert set(world.accounts()) == {'~/src/solo'}
+        assert '~/src/globex/infra' not in world.data()['hives']
+
+    def test_a_file_where_a_hive_was_is_gone(self, world):
+        shutil.rmtree(world.hives['solo'])
+        world.hives['solo'].write_text('')
+        world.ok('apiary', 'cleanup', cwd=world.home)
+        assert '~/src/solo' not in world.data()['hives']
+
+    def test_a_hive_listed_twice_goes_once_and_entirely(self, world):
+        world.write({'hives': [*world.data()['hives'], '~/src/solo']})
+        shutil.rmtree(world.hives['solo'])
+        out = world.ok('apiary', 'cleanup', cwd=world.home)
+        assert out.count('Removed ~/src/solo') == 1
+        assert '~/src/solo' not in world.data()['hives']
+
+    def test_a_hive_that_cannot_be_checked_is_kept(self, world):
+        locked = world.home / 'src' / 'acme'
+        locked.chmod(0)
+        try:
+            listed = world.ok('apiary', 'list', cwd=world.home)
+            r = world.run('apiary', 'cleanup', cwd=world.home)
+        finally:
+            locked.chmod(0o755)
+        assert '~/src/acme/infra (cannot be checked)' in listed
+        assert r.returncode == 1
+        assert 'Kept ~/src/acme/infra (cannot be checked)' in r.stdout
+        assert '~/src/acme/infra' in world.data()['hives']
+
+    def test_nothing_to_clean_up(self, world):
+        before = world.config.read_bytes()
+        out = world.ok('apiary', 'cleanup', cwd=world.home)
+        assert out == 'Nothing to clean up: every hive is present\n'
+        assert world.config.read_bytes() == before
+
+    def test_no_hives_configured(self, world):
+        world.config.unlink()
+        assert 'No hives configured' in world.ok('apiary', 'cleanup',
+                                                 cwd=world.home)
+        assert not world.config.exists()
+
+
+# A tmux that has one session, `busy`, whose HIVE_ROOT is FAKE_HIVE_ROOT.
+FAKE_TMUX = r"""#!{python}
+import os, sys
+args = sys.argv[1:]
+if args[:1] == ['list-sessions']:
+    print('busy')
+elif args[:1] == ['show-environment'] and args[2] == '=busy':
+    print('HIVE_ROOT=' + os.environ['FAKE_HIVE_ROOT'])
+else:
+    sys.exit(1)
+"""
+
+
+class TestMove:
+    def test_moves_the_directory_and_its_record(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'acme/infra')
+        home = world.account_home('acme/infra', 'claude')
+        world.ok('apiary', 'use', 'claude', 'acme/infra', '--hive', 'solo')
+        new = world.home / 'src' / 'moved'
+        out = world.ok('apiary', 'move', 'acme/infra', str(new),
+                       cwd=world.home)
+        assert 'Moved ~/src/acme/infra to ~/src/moved' in out
+        assert 'Its claude account entries moved with it' in out
+        assert not world.hives['acme/infra'].exists()
+        assert (new / 'repo-1').is_dir()
+        assert world.data()['hives'] == [
+            '~/src/moved', '~/src/globex/infra', '~/src/solo']
+        assert world.accounts()['~/src/moved']['claude']['home'] == (
+            f'~/{home.relative_to(world.home)}')
+        assert world.accounts()['~/src/solo'] == {
+            'claude': {'use': '~/src/moved'}}
+        assert '~/src/acme/infra' not in world.accounts()
+        # Its sessions, and the hive that uses it, still reach its login.
+        for hive in (new, world.hives['solo']):
+            seen = world.session('claude', cwd=hive / 'repo-1')
+            assert seen['home'] == str(home)
+
+    def test_moves_into_a_new_parent_by_path(self, world):
+        (world.home / 'src' / 'acme' / 'gh').mkdir()
+        new = world.home / 'src' / 'acme' / 'gh' / 'infra'
+        world.ok('apiary', 'move', '~/src/acme/infra', str(new),
+                 cwd=world.home)
+        assert world.data()['hives'][0] == '~/src/acme/gh/infra'
+        assert (new / 'repo-1').is_dir()
+
+    def test_a_hive_already_moved_by_hand_moves_only_its_record(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        new = world.home / 'src' / 'solo-2'
+        world.hives['solo'].rename(new)
+        out = world.ok('apiary', 'move', 'solo', str(new), cwd=world.home)
+        assert ('~/src/solo was already moved: the apiary now has it at '
+                '~/src/solo-2') in out
+        assert world.data()['hives'][2] == '~/src/solo-2'
+        assert list(world.accounts()) == ['~/src/solo-2']
+
+    @pytest.mark.parametrize('target, reason', [
+        ('src/globex/infra', 'Already in apiary: ~/src/globex/infra'),
+        ('src/solo/sub', 'Overlaps existing hive ~/src/solo'),
+        ('src', 'Overlaps existing hive'),
+        ('src/acme/infra/repo-2', 'Cannot move ~/src/acme/infra into itself'),
+        ('src/acme/infra', '~/src/acme/infra is already there'),
+        ('src/acme/infra/../infra', '~/src/acme/infra is already there'),
+        ('nowhere/infra', 'Not a directory: ~/nowhere'),
+        ('src/taken', 'Already exists: ~/src/taken'),
+    ])
+    def test_refusals_change_nothing(self, world, target, reason):
+        (world.home / 'src' / 'taken').mkdir()
+        before = world.config.read_bytes()
+        err = world.refused('apiary', 'move', 'acme/infra',
+                            str(world.home / target), cwd=world.home)
+        assert reason in err
+        assert world.config.read_bytes() == before
+        assert (world.hives['acme/infra'] / 'repo-1').is_dir()
+
+    def test_refuses_when_neither_path_is_there(self, world):
+        shutil.rmtree(world.hives['solo'])
+        err = world.refused('apiary', 'move', 'solo',
+                            str(world.home / 'src' / 'other'), cwd=world.home)
+        assert 'Neither ~/src/solo nor ~/src/other is a directory' in err
+
+    def test_refuses_a_path_that_still_has_accounts(self, world):
+        new = world.home / 'src' / 'new'
+        world.write({**world.data(), 'accounts': {
+            '~/src/new': {'claude': {'home': '~/old-home'}}}})
+        before = world.config.read_bytes()
+        err = world.refused('apiary', 'move', 'solo', str(new),
+                            cwd=world.home)
+        assert 'The apiary still has accounts for ~/src/new' in err
+        assert world.config.read_bytes() == before
+        assert world.hives['solo'].is_dir()
+
+    def test_refuses_a_hive_with_tmux_sessions_open(self, world):
+        tmux = world.bin / 'tmux'
+        tmux.write_text(FAKE_TMUX.format(python=sys.executable))
+        tmux.chmod(0o755)
+        err = world.refused('apiary', 'move', 'solo',
+                            str(world.home / 'src' / 'other'), cwd=world.home,
+                            FAKE_HIVE_ROOT=str(world.hives['solo']))
+        assert '~/src/solo has tmux sessions open: busy' in err
+        assert 'hive tmux kill ~/src/solo' in err
+        assert world.hives['solo'].is_dir()
+        world.ok('apiary', 'move', 'solo', str(world.home / 'src' / 'other'),
+                 cwd=world.home, FAKE_HIVE_ROOT=str(world.hives['acme/infra']))
+
+    def test_repairs_worktrees_that_point_at_its_repos(self, world, tmp_path):
+        repo = world.hives['solo'] / 'repo-1'
+        git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com']
+        subprocess.run([*git, 'init', '-q', str(repo)], check=True)
+        subprocess.run([*git, '-C', str(repo), 'commit', '-q',
+                        '--allow-empty', '-m', 'x'], check=True)
+        outside = tmp_path / 'outside'
+        subprocess.run([*git, '-C', str(repo), 'worktree', 'add', '-q',
+                        str(outside)], check=True)
+        world.ok('apiary', 'move', 'solo', str(world.home / 'src' / 'other'),
+                 cwd=world.home)
+        r = subprocess.run(['git', '-C', str(outside), 'status'],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
 
 
 def rows(out: str) -> list[str]:
