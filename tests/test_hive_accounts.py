@@ -1328,11 +1328,28 @@ class TestDefaultAccount:
     ('https://github.com/widget', None),
     ('/srv/git/acme/widget', None),
     ('../acme/widget', None),
+    ('./x:acme/widget', None),
+    ('/srv/a:b/acme/widget', None),
     ('file:///srv/git/acme/widget', None),
+    ('file://host/srv/acme/widget', None),
+    ('ssh:///acme/widget', None),
+    ('host:/srv/git/acme/widget', None),   # a directory on the host
+    ('me@box:/home/me/widget', None),
+    ('ssh://git@[::1/acme/widget', None),   # not a URL urllib can read
+    ('https://u@:80/acme/widget', None),
+    ('git@[::1]:acme/widget', None),
     ('https://github.com/-x/widget', None),
 ])
 def test_org_name(url, org):
     assert hive._org_name(url) == org
+
+
+@pytest.mark.parametrize('url', [
+    'https://u@host:abc/acme/widget',
+    'https://u@:80/acme/widget',
+])
+def test_an_unreadable_https_origin_still_loses_its_user(url):
+    assert 'u@' not in hive._normalize_origin_url(url)
 
 
 class TestPropertyAccount:
@@ -1447,11 +1464,23 @@ class TestPropertyAccount:
         assert out == ('✓ Property acme no longer uses the codex account of '
                        '~/src/globex/infra\n')
 
-    def test_a_property_no_hive_is_in_any_more_can_log_out(self, world):
+    def test_a_property_no_hive_is_in_any_more_is_listed_and_can_log_out(
+            self, world):
         world.ok('apiary', 'login', 'codex', '--property', 'globex')
         world.ok('apiary', 'remove', str(world.hives['globex/infra']))
+        assert rows(world.ok('apiary', 'list'))[-1] == (
+            '✗ property globex (no hive is in it; it has codex accounts: '
+            'hive apiary logout CLI --property globex)')
+        err = world.refused('apiary', 'login', 'claude', '--property', 'x')
+        assert 'Properties: acme, globex' in err
         world.ok('apiary', 'logout', 'codex', '--property', 'globex')
         assert world.data()['property_accounts'] == {}
+        assert 'globex' not in world.ok('apiary', 'list')
+
+    def test_no_empty_property_accounts_key_is_written(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        world.ok('apiary', 'login', 'codex', '--default')
+        assert 'property_accounts' not in world.data()
 
     @pytest.mark.parametrize('own', ['login', 'use'])
     def test_a_hive_logout_says_it_now_uses_the_propertys(self, world, own):
@@ -1486,12 +1515,73 @@ class TestPropertyAccount:
         world.write({**world.data(), 'property_accounts': {
             'acme': {'claude': {'use': '~/src/globex/infra'}}}})
         err = world.refused('claude')
+        assert ('~/src/acme/infra uses the claude account of property acme, '
+                'which uses that of ~/src/globex/infra, which has none') in err
+
+    def test_a_hive_using_itself_is_not_taken_for_one_in_two_orgs(
+            self, world):
+        world.ok('apiary', 'login', 'claude', '--property', 'acme')
+        world.write({**world.data(), 'accounts': {
+            '~/src/acme/infra': {'claude': {'use': '~/src/acme/infra'}}}})
+        err = world.refused('claude')
         assert ('~/src/acme/infra uses the claude account of '
-                '~/src/globex/infra, which has none') in err
+                '~/src/acme/infra, which has none') in err
+        assert 'more than one org' not in err
+        claude = world.ok('apiary', 'accounts').split('  codex\n')[0]
+        assert below(claude, '    ✗ uses ~/src/acme/infra, which has no '
+                     'account') == ['infra']
+
+    @pytest.mark.parametrize('origin', [
+        'git@[::1]:globex/tools',           # git takes it; no org read
+        'https://git.example.com/tools',    # at the server's root
+        'host:/srv/git/tools',              # a directory on the host
+        None,                               # git cannot read the repo
+    ])
+    def test_a_repo_whose_org_is_unknown_is_another_org(self, world,
+                                                        origin):
+        world.clone('acme/infra', origin or 'https://github.com/acme/x',
+                    name='repo-2')
+        if origin is None:
+            (world.hives['acme/infra'] / 'repo-2/.git/config').write_text(
+                '[broken\n')
+        world.ok('apiary', 'login', 'codex', '--property', 'acme')
+        err = world.refused('codex')
+        assert ('Its repos are in more than one org, acme, an unknown org'
+                in err)
+        assert rows(world.ok('apiary', 'list'))[0] == (
+            '✓ ~/src/acme/infra  no property: repos in acme, an unknown org')
+
+    @pytest.mark.parametrize('origin', ['/srv/git/tools', '../tools',
+                                        'file:///srv/git/tools', ''])
+    def test_a_repo_with_a_local_origin_or_none_is_in_no_org(self, world,
+                                                             origin):
+        world.clone('acme/infra', origin or 'x', name='repo-2')
+        if not origin:
+            subprocess.run(['git', '-C', str(world.hives['acme/infra']
+                                             / 'repo-2'),
+                            'config', '--unset', 'remote.origin.url'],
+                           check=True)
+        world.ok('apiary', 'login', 'codex', '--property', 'acme')
+        assert world.session('codex')['home'] == str(
+            self.property_home(world, 'codex'))
+
+    @pytest.mark.parametrize('origin, shown', [
+        ('ssh://git@[::1/acme/solo', 'no property: repos in an unknown org'),
+        ('https://u@host:abc/acme/solo', 'property acme'),   # a bad port
+    ])
+    def test_a_malformed_origin_breaks_no_listing(self, world, origin,
+                                                  shown):
+        world.clone('solo', origin)
+        world.ok('apiary', 'login', 'codex', '--property', 'globex')
+        assert f'✓ ~/src/solo  {shown}' in rows(world.ok('apiary', 'list'))
+        world.ok('apiary', 'accounts')
+        err = world.refused('codex', cwd=world.hives['solo'])
+        assert err.startswith('✗ No codex account for ~/src/solo\n')
 
     def test_a_hive_in_two_orgs_is_in_neither(self, world):
         world.clone('acme/infra', 'https://github.com/globex/tools',
                     name='repo-2')
+        assert 'property' not in world.refused('codex')   # nothing to set
         world.ok('apiary', 'login', 'codex', '--default')
         default = str(world.home / '.config/hive/accounts/default/codex')
         assert world.session('codex')['home'] == default
@@ -1505,6 +1595,10 @@ class TestPropertyAccount:
         world.ok('apiary', 'login', 'codex')
         assert world.session('codex')['home'] == str(
             world.account_home('acme/infra', 'codex'))
+        out = world.ok('apiary', 'logout', 'codex')
+        assert out.endswith('  Its codex launches are refused until it has '
+                            'one again: its repos are in more than one org, '
+                            'and the property of one has a codex account\n')
 
     def test_list_shows_each_hives_property(self, world):
         world.clone('acme/infra', 'https://github.com/globex/tools',

@@ -600,7 +600,8 @@ path does not list sessions started at the old one.
 
 `hive apiary cleanup` removes the hives whose directories are gone, and their
 use of other hives' accounts. Like `remove`, it keeps a hive that holds a login
-or lends its account to another hive that stays, and says how to drop it first
+or lends its account to another hive that stays, a property or the apiary
+default, and says how to drop it first
 (`hive apiary logout claude --hive ~/src/old`), so that no login is left where
 nothing lists it. It exits 1 if it keeps any, under `--dry-run` too.
 
@@ -651,11 +652,19 @@ up until that use is dropped, and `hive apiary move` carries the use along.
 A hive whose repos are in more than one org is in no property. It goes on to
 the default, unless one of those orgs has a property account: then which one
 it should use is unknown, and `hive claude` and `hive codex` refuse to start
-until it has an account of its own.
+until it has an account of its own. A repo with no origin, or a local one,
+counts for no org. One whose org cannot be told counts as an org of its own
+that no property has: its origin names none (such as `host:/srv/git/x` or a
+repo at a server's root), or git cannot read the repo. hive reads an org as
+the first part of the origin's path, so a forge served under a sub-path, such
+as `https://host/gitea/acme/x`, reads as the org `gitea`; `hive apiary list`
+shows which org each hive is in. It also lists a property that holds accounts
+but that no hive is in any more, which nothing else would.
 
 `hive apiary accounts` asks each CLI about each login, and lists the accounts
 with the repos on them: claude's accounts by name, then codex's, with the hives
-that have no account last under `none`.
+that have no account last under `none`, and those refused for being in more
+than one org under `none: repos in more than one org`.
 
 ```text
 ━━ Forgejo (home) ━━

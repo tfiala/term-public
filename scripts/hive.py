@@ -366,7 +366,14 @@ def _normalize_origin_url(url: str) -> str:
     """
     url = url.rstrip('/').removesuffix('.git')
     if url.startswith('https://') or url.startswith('http://'):
-        parsed = urlparse(url)
+        try:
+            parsed = urlparse(url)
+            parsed.port   # raises for one that is not a number
+        except ValueError:
+            parsed = None
+        if parsed is None or (parsed.username and not parsed.hostname):
+            # Not one urllib can take apart: drop its user part anyway.
+            return re.sub(r'^(\w+://)[^/@]*@', r'\1', url)
         if parsed.username:
             # Rebuild without userinfo
             netloc = parsed.hostname
@@ -2078,6 +2085,7 @@ def cmd_apiary(args: argparse.Namespace) -> None:
             else:
                 why = 'not found' if gone else 'cannot be checked'
                 print(f'  {CROSS()} {display} {C.dim(f"({why})")}')
+        _list_orphan_properties(orgs)
 
     elif action == 'add':
         path = Path(args.path).resolve() if args.path else Path.cwd().resolve()
@@ -2115,9 +2123,22 @@ def _property_shown(orgs: list[str]) -> str:
     """After a hive in `hive apiary list`: its property, from its orgs."""
     if not orgs:
         return ''
-    text = (f'property {orgs[0]}' if len(orgs) == 1
-            else 'no property: repos in ' + ', '.join(orgs))
+    name = _hive_property(orgs)
+    text = (f'property {name}' if name
+            else f'no property: repos in {_orgs_shown(orgs)}')
     return f'  {C.dim(text)}'
+
+
+def _list_orphan_properties(orgs: dict[Path, list[str]]) -> None:
+    """After the hives in `hive apiary list`: each property that holds
+    accounts but that no hive is in, which nothing else lists."""
+    used = {_hive_property(hive_orgs) for hive_orgs in orgs.values()}
+    for owner, entries in _load_accounts().items():
+        if isinstance(owner, _Property) and entries and owner.name not in used:
+            clis = ', '.join(entries)
+            print(f'  {CROSS()} property {owner.name} '
+                  + C.dim(f'(no hive is in it; it has {clis} accounts: '
+                          f'hive apiary logout CLI --property {owner.name})'))
 
 
 def _hive_overlap(path: Path, hives: list[Path]) -> str | None:
@@ -2467,26 +2488,77 @@ class _Property:
 _PROPERTY_NAME = re.compile(r'[a-z0-9][a-z0-9._-]*')
 
 
+# The org of a repo whose org cannot be told: one with a remote origin that
+# names none hive can read, or one git cannot read. No property has it, so a
+# hive with such a repo beside another org's is in more than one org.
+_UNKNOWN_ORG = '?'
+
+
+def _scp_path(url: str) -> str | None:
+    """The path of a [user@]host:path origin, which git reads as such when no
+    / comes before the colon; None for any other."""
+    match = re.fullmatch(r'[^/:]+:(.*)', url)
+    return match.group(1) if match else None
+
+
 def _org_name(url: str) -> str | None:
     """The org (or user) a repo is in, by its origin URL: the first part of
-    its path on the forge, in lower case. None for a local path."""
+    its path on a forge, in lower case. None for a local path, or a remote
+    that names none: a path from a host's root, or one with no repo below.
+    """
     if '://' in url:
-        parsed = urlparse(url)
-        path = parsed.path if parsed.scheme != 'file' and parsed.netloc else ''
-    else:   # [user@]host:path, which git reads as such when no / comes first
-        match = re.fullmatch(r'[^/:]+:(.*)', url)
-        path = match.group(1) if match else ''
+        try:
+            parsed = urlparse(url)
+            host = parsed.hostname
+        except ValueError:
+            return None
+        path = parsed.path if parsed.scheme != 'file' and host else ''
+    else:
+        path = _scp_path(url) or ''
+        if path.startswith('/'):   # a directory on the host, not a forge's
+            path = ''
     parts = [part for part in path.split('/') if part]
     name = parts[0].casefold() if len(parts) > 1 else ''
     return name if _PROPERTY_NAME.fullmatch(name) else None
 
 
-def _hive_orgs(hive: Path, urls: list[str] | None = None) -> list[str]:
-    """The orgs of a hive's member repos, sorted: if one, it is the hive's
-    property. ``urls``: their origin URLs, if already known."""
-    if urls is None:
-        urls = _hive_repo_urls(hive)
-    return sorted({org for org in map(_org_name, urls) if org})
+def _repo_org(repo: Path) -> str | None:
+    """The org of a repo's origin: None if it has no origin or a local one,
+    ``_UNKNOWN_ORG`` if git cannot read the repo or the origin names none.
+    """
+    r = _git(['config', '--get', 'remote.origin.url'], cwd=repo)
+    url = r.stdout.strip()
+    if r.returncode == 1 and not url:   # no origin
+        return None
+    if r.returncode != 0:
+        return _UNKNOWN_ORG
+    if url.startswith('file://') or ('://' not in url
+                                     and _scp_path(url) is None):
+        return None   # a local path
+    return _org_name(url) or _UNKNOWN_ORG
+
+
+def _hive_orgs(hive: Path) -> list[str]:
+    """The orgs of a hive's member repos, sorted; ``_UNKNOWN_ORG`` among them
+    for any whose org cannot be told. See ``_hive_property``."""
+    try:
+        repos = _discover_repos(hive)
+    except OSError:
+        return []   # the hive's directory is gone, or cannot be read
+    return sorted({org for org in (_repo_org(repo) for repo, _ in repos)
+                   if org})
+
+
+def _hive_property(orgs: list[str]) -> str | None:
+    """The property of a hive with repos in ``orgs``: their one org, if
+    it is known."""
+    return orgs[0] if len(orgs) == 1 and orgs[0] != _UNKNOWN_ORG else None
+
+
+def _orgs_shown(orgs: list[str]) -> str:
+    known = [org for org in orgs if org != _UNKNOWN_ORG]
+    return ', '.join(known + (['an unknown org'] if _UNKNOWN_ORG in orgs
+                              else []))
 
 
 def _apiary_orgs() -> dict[Path, list[str]]:
@@ -2619,8 +2691,8 @@ def _account_chain(owner: Path | _Property | None, cli: str,
             if not named:   # no need to ask git
                 current = None
                 continue
-            if orgs is None:
-                orgs = _hive_orgs(current)
+            if orgs is None or current != _owner_key(owner):
+                orgs = _hive_orgs(current)   # given only for the start
             with_account = [org for org in orgs if org in named]
             if len(orgs) > 1 and with_account:
                 return chain, None
@@ -2887,8 +2959,11 @@ def _account_property(spec: str) -> _Property:
     name would get an account that nothing uses.
     """
     name = spec.casefold()
-    known = {org for orgs in _apiary_orgs().values() for org in orgs}
-    if name in known or _Property(name) in _load_accounts():
+    known = {org for orgs in _apiary_orgs().values() for org in orgs
+             if org != _UNKNOWN_ORG}
+    known |= {owner.name for owner in _load_accounts()
+              if isinstance(owner, _Property)}
+    if name in known:
         return _Property(name)
     _account_error(f'No hive in the apiary has repos in an org named {spec}',
                    f'Properties: {", ".join(sorted(known)) or "none"}')
@@ -3009,6 +3084,10 @@ def _say_what_it_now_uses(owner: Path | _Property | None, cli: str) -> None:
     if owner is None:
         return
     chain, home = _account_chain(owner, cli)
+    if chain == [_owner_key(owner)] and home is None:
+        print(f'  Its {cli} launches are refused until it has one again: its '
+              'repos are in more than one org, and the property of one has '
+              f'a {cli} account')
     if home is None or len(chain) < 2:
         return
     whose = (f'the apiary default {cli} account' if chain[1] is None
@@ -3180,6 +3259,7 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
                 for name, entry in entries.items() if 'home' in entry}
             urls = {hive: pool.submit(_hive_repo_urls, hive)
                     for hive in by_path}
+            orgs = {hive: pool.submit(_hive_orgs, hive) for hive in by_path}
     finally:
         spinner.stop()
 
@@ -3189,8 +3269,7 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
         return _display_path(by_path.get(owner, owner))
 
     def heading(hive: Path, name: str) -> _AccountHeading:
-        chain, home = _account_chain(hive, name,
-                                     _hive_orgs(hive, urls[hive].result()))
+        chain, home = _account_chain(hive, name, orgs[hive].result())
         if home is None:
             if len(chain) == 1 and name not in accounts.get(hive, {}):
                 return _AccountHeading(
@@ -3266,22 +3345,24 @@ def _launch_agent(cli_name: str, agent_args: list[str]) -> None:
             _account_error(
                 f'No {cli_name} account for {_display_path(hive)}',
                 'Its repos are in more than one org, '
-                f'{", ".join(_hive_orgs(hive))}, and the property of one '
+                f'{_orgs_shown(_hive_orgs(hive))}, and the property of one '
                 f'has a {cli_name} account: which one is meant is unknown',
                 *_login_hint(cli_name, hive))
         if chain == [hive.resolve(), None]:   # none of its own, no other
-            orgs = _hive_orgs(hive)
+            name = _hive_property(_hive_orgs(hive))
             _account_error(
                 f'No {cli_name} account for {_display_path(hive)}',
                 *_login_hint(cli_name, hive),
                 *([f"Or set its property's:    hive apiary login {cli_name} "
-                   f'{_owner_option(_Property(orgs[0]))}']
-                  if len(orgs) == 1 else []),
+                   f'{_owner_option(_Property(name))}'] if name else []),
                 f'Or set the default:       hive apiary login {cli_name} '
                 '--default')
+        # A loop, or a `use` of a hive that has no account, on the way.
+        via = ', which uses that of '.join(
+            _owner_shown(o) for o in (chain[1:] or chain))
         _account_error(
             f'{_display_path(hive)} uses the {cli_name} account of '
-            f'{_owner_shown(owner)}, which has none',
+            f'{via}, which has none',
             *_login_hint(cli_name, hive))
     _require_agent_cli(cli)
     logged_in, detail = False, 'not logged in'
