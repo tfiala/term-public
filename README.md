@@ -620,6 +620,21 @@ hive claude --resume                      # start a session on this hive's accou
 hive codex exec "run the tests"
 ```
 
+The apiary can also have a default account for each CLI, which every hive
+without one of its own uses. Give `--default` instead of a hive:
+
+```bash
+hive apiary login claude --default        # a login of the default's own
+hive apiary use codex acme/infra --default  # or uses a hive's account
+hive apiary logout claude --default       # drop it
+```
+
+A hive's own account, or its `use` of another hive's, always wins over the
+default. `use` takes only a hive that has an account of its own, never one that
+is only on the default. A hive whose account the default uses cannot log out,
+be removed or be cleaned up until the default stops using it, and `hive apiary
+move` carries the default's `use` along.
+
 `hive apiary accounts` asks each CLI about each login, and lists the accounts
 with the repos on them: claude's accounts by name, then codex's, with the hives
 that have no account last under `none`.
