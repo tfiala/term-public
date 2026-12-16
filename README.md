@@ -590,11 +590,11 @@ one write: its place in the list (and so its tmux color), its claude and codex
 account entries, and other hives' use of its accounts. A login home keeps its
 directory, so the login stays, and a hive later made at the old path gets a
 login home of its own. If the directory was already moved by hand, `move`
-updates only the apiary; that is also how to finish a move whose config write
-failed. It refuses while the hive has tmux sessions open. Afterwards it runs
-`git worktree repair` in each repo, `.local/` clones included, naming the
-worktrees that moved with it, so worktrees inside the hive and outside it keep
-working. claude keeps session history and auto memory by the repo's path, so
+updates the apiary and repairs worktrees without moving anything; that is also
+how to finish a move whose config write failed. It refuses while the hive has
+tmux sessions open. Afterwards it runs `git worktree repair` in each repo,
+`.local/` clones included, naming the worktrees that moved with it, so
+worktrees inside the hive and outside it keep working. claude keeps session history and auto memory by the repo's path, so
 `claude --resume` at the new path does not list sessions started at the old
 one.
 

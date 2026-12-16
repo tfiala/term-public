@@ -1013,6 +1013,16 @@ class TestMove:
         world.ok('apiary', 'move', 'solo', str(new), cwd=world.home)
         assert world.data()['hives'][2] == '~/src/new'
 
+    def test_leftover_accounts_of_two_clis_are_named_once(self, world):
+        world.write({**world.data(), 'accounts': {'~/src/new': {
+            'claude': {'home': '~/a'}, 'codex': {'use': '~/src/solo'}}}})
+        err = world.refused('apiary', 'move', 'solo',
+                            str(world.home / 'src' / 'new'), cwd=world.home)
+        assert err.splitlines()[1:] == [
+            '  Drop them first:',
+            '    hive apiary logout claude --hive ~/src/new',
+            '    hive apiary logout codex --hive ~/src/new']
+
     def test_refuses_a_hive_with_tmux_sessions_open(self, world):
         tmux = world.bin / 'tmux'
         tmux.write_text(FAKE_TMUX.format(python=sys.executable))
@@ -1037,7 +1047,9 @@ class TestMove:
         assert 'git worktree repair failed in broken' in r.stderr
         assert world.data()['hives'][2] == '~/src/other'
 
-    def test_repairs_worktrees_inside_and_outside(self, world, tmp_path):
+    @pytest.mark.parametrize('by_hand', [False, True])
+    def test_repairs_worktrees_inside_and_outside(self, world, tmp_path,
+                                                  by_hand):
         git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com']
 
         def repo_at(path: Path) -> None:
@@ -1049,26 +1061,39 @@ class TestMove:
             subprocess.run([*git, '-C', str(repo), 'worktree', 'add', '-q',
                             '-b', path.name, str(path)], check=True)
 
-        hive_dir = world.hives['solo']
-        repo, clone = hive_dir / 'repo-1', hive_dir / 'repo-1/.local/clone'
-        repo_at(repo)
-        repo_at(clone)
-        worktree(repo, repo / '.claude' / 'worktrees' / 'inner')
-        worktree(repo, hive_dir / 'beside')
-        worktree(repo, tmp_path / 'outside')
-        worktree(clone, tmp_path / 'clone-outside')
-        new = world.home / 'src' / 'other'
-        world.ok('apiary', 'move', 'solo', str(new), cwd=world.home)
-        for path in (new / 'repo-1/.claude/worktrees/inner', new / 'beside',
-                     tmp_path / 'outside', tmp_path / 'clone-outside'):
-            r = subprocess.run(['git', '-C', str(path), 'status'],
-                               capture_output=True, text=True)
-            assert r.returncode == 0, (path, r.stderr)
-        for main in (new / 'repo-1', new / 'repo-1/.local/clone'):
+        def prunable(main: Path) -> list[str]:
             listed = subprocess.run(
                 ['git', '-C', str(main), 'worktree', 'list', '--porcelain'],
                 capture_output=True, text=True, check=True).stdout
-            assert 'prunable' not in listed, listed
+            return [Path(block.splitlines()[0][len('worktree '):]).name
+                    for block in listed.split('\n\n')
+                    if '\nprunable' in block]
+
+        hive_dir = world.hives['solo']
+        repo, clone = hive_dir / 'repo-1', hive_dir / 'repo-1/.local/clone'
+        elsewhere = tmp_path / 'elsewhere'   # a repo outside the hive
+        for main in (repo, clone, elsewhere):
+            repo_at(main)
+        worktree(repo, repo / '.claude' / 'worktrees' / 'inner')
+        worktree(repo, hive_dir / 'beside')
+        worktree(repo, tmp_path / 'outside')
+        worktree(repo, hive_dir / 'deleted')
+        shutil.rmtree(hive_dir / 'deleted')   # without `git worktree remove`
+        worktree(clone, tmp_path / 'clone-outside')
+        worktree(elsewhere, hive_dir / 'of-elsewhere')
+        new = world.home / 'src' / 'other'
+        if by_hand:
+            hive_dir.rename(new)
+        world.ok('apiary', 'move', 'solo', str(new), cwd=world.home)
+        for path in (new / 'repo-1/.claude/worktrees/inner', new / 'beside',
+                     tmp_path / 'outside', tmp_path / 'clone-outside',
+                     new / 'of-elsewhere'):
+            r = subprocess.run(['git', '-C', str(path), 'status'],
+                               capture_output=True, text=True)
+            assert r.returncode == 0, (path, r.stderr)
+        assert prunable(new / 'repo-1') == ['deleted']
+        assert prunable(new / 'repo-1/.local/clone') == []
+        assert prunable(elsewhere) == []
 
 
 def rows(out: str) -> list[str]:

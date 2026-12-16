@@ -2211,10 +2211,12 @@ def _apiary_move(args: argparse.Namespace) -> None:
         _account_error(overlap)
     orphaned = sorted(_load_accounts().get(new, {}))
     if orphaned:
+        drop = [f'hive apiary logout {cli} {_hive_option(new)}'
+                for cli in orphaned]
         _account_error(f'The apiary still has {" and ".join(orphaned)} '
                        f'accounts for {shown_new}',
-                       *(f'Drop them first: hive apiary logout {cli} '
-                         f'{_hive_option(new)}' for cli in orphaned))
+                       *([f'Drop them first: {drop[0]}'] if len(drop) == 1
+                         else ['Drop them first:', *(f'  {d}' for d in drop)]))
     gone = _hive_gone(hive)
     if gone is None:
         _account_error(f'Cannot check {shown_old}')
@@ -2222,6 +2224,7 @@ def _apiary_move(args: argparse.Namespace) -> None:
         if not new.is_dir():
             _account_error(f'Neither {shown_old} nor {shown_new} is a '
                            'directory')
+        worktrees = _inner_worktrees(new, old)
         moved = False
     else:
         if os.path.lexists(new):
@@ -2235,7 +2238,7 @@ def _apiary_move(args: argparse.Namespace) -> None:
                            f'{", ".join(sessions)}',
                            f'Close them first: hive tmux kill '
                            f'{_shell_path(hive)}')
-        worktrees = _inner_worktrees(old)
+        worktrees = _inner_worktrees(old, old)
         try:
             os.rename(old, new)
         except OSError as exc:
@@ -2257,16 +2260,18 @@ def _apiary_move(args: argparse.Namespace) -> None:
     clis = sorted(_load_accounts().get(new, {}))
     if clis:
         print(f'  Its {" and ".join(clis)} account entries moved with it')
-    if moved and not _repair_worktrees(new, worktrees):
+    if not _repair_worktrees(new, worktrees):
         sys.exit(1)
 
 
-def _inner_worktrees(hive: Path) -> dict[Path, list[Path]]:
+def _inner_worktrees(hive: Path, was: Path) -> dict[Path, list[Path]]:
     """Each repo in ``hive`` (its .local/ clones too), by path relative to
-    it, with the linked worktrees of the repo that lie inside it.
+    it, with the linked worktrees that git records for the repo under
+    ``was``, where the hive was: relative to that, and there in ``hive``.
 
-    Read before a move: git records worktrees by absolute path, so those
-    must be named to ``git worktree repair`` at their new paths.
+    git records worktrees by absolute path, so those that move with the hive
+    must be named to ``git worktree repair`` at their new paths. Read before
+    a move (``hive`` is ``was``), or after one made by hand.
     """
     repos = [repo for main, nested in _discover_repos(hive)
              for repo in (main, *nested)]
@@ -2276,9 +2281,11 @@ def _inner_worktrees(hive: Path) -> dict[Path, list[Path]]:
         paths = [Path(line[len('worktree '):]).resolve()
                  for line in (listed or '').splitlines()
                  if line.startswith('worktree ')]
-        inner[repo.relative_to(hive)] = [   # the first is the main worktree
-            p.relative_to(hive) for p in paths[1:]
-            if hive in p.parents and p != repo.resolve() and p.is_dir()]
+        here = repo.relative_to(hive)
+        inner[here] = [   # the first is the main worktree
+            p.relative_to(was) for p in paths[1:]
+            if was in p.parents and p.relative_to(was) != here
+            and (hive / p.relative_to(was)).is_dir()]
     # A worktree whose main repo moves with it is repaired from that repo.
     linked = {w for worktrees in inner.values() for w in worktrees}
     return {repo: worktrees for repo, worktrees in inner.items()
