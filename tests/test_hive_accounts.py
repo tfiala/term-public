@@ -1352,6 +1352,16 @@ def test_an_unreadable_https_origin_still_loses_its_user(url):
     assert 'u@' not in hive._normalize_origin_url(url)
 
 
+@pytest.mark.parametrize('url', [
+    'https://user:p@ss@host:abc/acme/widget',   # an @ in the password
+    'https://:secret@host/acme/widget',         # a password, no user
+    'http://user:p@ss@host/acme/widget',
+])
+def test_an_https_origin_loses_its_whole_user_part(url):
+    assert hive._normalize_origin_url(url).split('://')[1].startswith(
+        'host')
+
+
 class TestPropertyAccount:
     """acme/infra and solo are in the org acme; globex/infra in globex."""
 
@@ -1467,6 +1477,7 @@ class TestPropertyAccount:
     def test_a_property_no_hive_is_in_any_more_is_listed_and_can_log_out(
             self, world):
         world.ok('apiary', 'login', 'codex', '--property', 'globex')
+        assert '✗' not in world.ok('apiary', 'list')   # a hive is in it
         world.ok('apiary', 'remove', str(world.hives['globex/infra']))
         assert rows(world.ok('apiary', 'list'))[-1] == (
             '✗ property globex (no hive is in it; it has codex accounts: '
@@ -1531,25 +1542,71 @@ class TestPropertyAccount:
         assert below(claude, '    ✗ uses ~/src/acme/infra, which has no '
                      'account') == ['infra']
 
-    @pytest.mark.parametrize('origin', [
-        'git@[::1]:globex/tools',           # git takes it; no org read
-        'https://git.example.com/tools',    # at the server's root
-        'host:/srv/git/tools',              # a directory on the host
-        None,                               # git cannot read the repo
+    @staticmethod
+    def break_repo(world, how: str) -> None:
+        """Make acme/infra's repo-2 one whose org cannot be told."""
+        hive_dir = world.hives['acme/infra']
+        repo = hive_dir / 'repo-2'
+        if how.startswith('origin '):
+            world.clone('acme/infra', how.removeprefix('origin '),
+                        name='repo-2')
+        elif how == 'corrupt config':
+            world.clone('acme/infra', 'https://github.com/acme/x',
+                        name='repo-2')
+            (repo / '.git/config').write_text('[broken\n')
+        elif how == 'no HEAD':
+            world.clone('acme/infra', 'https://github.com/globex/x',
+                        name='repo-2')
+            (repo / '.git/HEAD').unlink()
+        elif how == 'empty .git in a repo':
+            # git run in it would read the hive's own origin, acme's.
+            subprocess.run(['git', 'init', '-q', str(hive_dir)], check=True)
+            subprocess.run(['git', '-C', str(hive_dir), 'config',
+                            'remote.origin.url',
+                            'https://github.com/acme/hive'], check=True)
+            (repo / '.git').mkdir(parents=True)
+
+    @pytest.mark.parametrize('how', [
+        'origin git@[::1]:globex/tools',         # git takes it; no org read
+        'origin https://git.example.com/tools',  # at the server's root
+        'origin host:/srv/git/tools',            # a directory on the host
+        'origin ',                               # an empty URL
+        'corrupt config',                        # git cannot read the repo
+        'no HEAD',
+        'empty .git in a repo',
     ])
-    def test_a_repo_whose_org_is_unknown_is_another_org(self, world,
-                                                        origin):
-        world.clone('acme/infra', origin or 'https://github.com/acme/x',
-                    name='repo-2')
-        if origin is None:
-            (world.hives['acme/infra'] / 'repo-2/.git/config').write_text(
-                '[broken\n')
+    def test_a_repo_whose_org_is_unknown_is_another_org(self, world, how):
+        self.break_repo(world, how)
         world.ok('apiary', 'login', 'codex', '--property', 'acme')
         err = world.refused('codex')
         assert ('Its repos are in more than one org, acme, an unknown org'
                 in err)
         assert rows(world.ok('apiary', 'list'))[0] == (
             '✓ ~/src/acme/infra  no property: repos in acme, an unknown org')
+
+    def test_every_origin_url_counts(self, world):
+        # git fetches from the first, which `config --get` does not give.
+        repo = world.hives['acme/infra'] / 'repo-1'
+        subprocess.run(['git', '-C', str(repo), 'config', '--add',
+                        'remote.origin.url', 'https://github.com/acme/x'],
+                       check=True)
+        world.ok('apiary', 'login', 'codex', '--property', 'acme')
+        assert world.session('codex')['home'] == str(
+            self.property_home(world, 'codex'))
+        subprocess.run(['git', '-C', str(repo), 'config', '--replace-all',
+                        'remote.origin.url', 'https://github.com/globex/x'],
+                       check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', '--add',
+                        'remote.origin.url', 'https://github.com/acme/x'],
+                       check=True)
+        assert ('Its repos are in more than one org, acme, globex'
+                in world.refused('codex'))
+
+    def test_the_unknown_org_is_no_property(self, world):
+        self.break_repo(world, 'corrupt config')
+        err = world.refused('apiary', 'login', 'codex', '--property', '?')
+        assert 'Properties: acme, globex\n' in err
+        assert 'property_accounts' not in world.data()
 
     @pytest.mark.parametrize('origin', ['/srv/git/tools', '../tools',
                                         'file:///srv/git/tools', ''])

@@ -96,7 +96,7 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from stat import S_ISDIR
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse
 
 
 # --- Color helpers ------------------------------------------------------------
@@ -366,21 +366,8 @@ def _normalize_origin_url(url: str) -> str:
     """
     url = url.rstrip('/').removesuffix('.git')
     if url.startswith('https://') or url.startswith('http://'):
-        try:
-            parsed = urlparse(url)
-            parsed.port   # raises for one that is not a number
-        except ValueError:
-            parsed = None
-        if parsed is None or (parsed.username and not parsed.hostname):
-            # Not one urllib can take apart: drop its user part anyway.
-            return re.sub(r'^(\w+://)[^/@]*@', r'\1', url)
-        if parsed.username:
-            # Rebuild without userinfo
-            netloc = parsed.hostname
-            if parsed.port:
-                netloc += f':{parsed.port}'
-            url = urlunparse((parsed.scheme, netloc, parsed.path,
-                              parsed.params, parsed.query, parsed.fragment))
+        # Up to the last @ before the path: a password may hold an @ too.
+        url = re.sub(r'^(https?://)[^/?#]*@', r'\1', url)
     return url
 
 
@@ -2480,7 +2467,8 @@ def _account_error(*lines: str):
 
 @dataclass(frozen=True)
 class _Property:
-    """The hives whose repos are all in the forge org ``name``."""
+    """The hives whose repos are in the forge org ``name`` and no other, as
+    ``_hive_orgs`` and ``_hive_property`` tell it."""
     name: str
 
 
@@ -2522,18 +2510,28 @@ def _org_name(url: str) -> str | None:
     return name if _PROPERTY_NAME.fullmatch(name) else None
 
 
-def _repo_org(repo: Path) -> str | None:
-    """The org of a repo's origin: None if it has no origin or a local one,
-    ``_UNKNOWN_ORG`` if git cannot read the repo or the origin names none.
+def _repo_orgs(repo: Path) -> set[str]:
+    """The orgs of a repo's origin URLs, every one (git fetches from the
+    first and pushes to all): none for no origin or a local one, and
+    ``_UNKNOWN_ORG`` for one that names none, or if git cannot read the repo.
+
+    Only the repo's own config and its own .git: not a repo around it.
     """
-    r = _git(['config', '--get', 'remote.origin.url'], cwd=repo)
-    url = r.stdout.strip()
-    if r.returncode == 1 and not url:   # no origin
-        return None
+    r = _git(['--git-dir', str(repo / '.git'), 'config', '--local',
+              '--get-all', 'remote.origin.url'], cwd=repo)
+    if r.returncode == 1 and not r.stdout.strip():   # no origin
+        return set()
     if r.returncode != 0:
-        return _UNKNOWN_ORG
-    if url.startswith('file://') or ('://' not in url
-                                     and _scp_path(url) is None):
+        return {_UNKNOWN_ORG}
+    return {org for org in map(_origin_org, r.stdout.splitlines()) if org}
+
+
+def _origin_org(url: str) -> str | None:
+    """The org of one origin URL: None for a local path, ``_UNKNOWN_ORG``
+    for one that names none."""
+    url = url.strip()
+    if url.startswith('file://') or (
+            url and '://' not in url and _scp_path(url) is None):
         return None   # a local path
     return _org_name(url) or _UNKNOWN_ORG
 
@@ -2545,8 +2543,7 @@ def _hive_orgs(hive: Path) -> list[str]:
         repos = _discover_repos(hive)
     except OSError:
         return []   # the hive's directory is gone, or cannot be read
-    return sorted({org for org in (_repo_org(repo) for repo, _ in repos)
-                   if org})
+    return sorted(set().union(*(_repo_orgs(repo) for repo, _ in repos)))
 
 
 def _hive_property(orgs: list[str]) -> str | None:

@@ -652,10 +652,11 @@ up until that use is dropped, and `hive apiary move` carries the use along.
 A hive whose repos are in more than one org is in no property. It goes on to
 the default, unless one of those orgs has a property account: then which one
 it should use is unknown, and `hive claude` and `hive codex` refuse to start
-until it has an account of its own. A repo with no origin, or a local one,
-counts for no org. One whose org cannot be told counts as an org of its own
-that no property has: its origin names none (such as `host:/srv/git/x` or a
-repo at a server's root), or git cannot read the repo. hive reads an org as
+until it has an account of its own. Each of a repo's origin URLs counts, if it
+has more than one. A repo with no origin, or a local one, counts for no org.
+One whose org cannot be told counts as an org of its own that no property has:
+an origin names none (such as `host:/srv/git/x`, a repo at a server's root, or
+an empty URL), or git cannot read the repo. hive reads an org as
 the first part of the origin's path, so a forge served under a sub-path, such
 as `https://host/gitea/acme/x`, reads as the org `gitea`; `hive apiary list`
 shows which org each hive is in. It also lists a property that holds accounts
