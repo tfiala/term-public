@@ -811,8 +811,8 @@ class TestCleanup:
         shutil.rmtree(world.hives['acme/infra'])
         r = world.run('apiary', 'cleanup', cwd=world.home)
         assert r.returncode == 1
-        assert 'Other hives use the codex account of ~/src/acme/infra:' in (
-            r.stdout)
+        assert ('The codex account of ~/src/acme/infra is used by:\n'
+                '    ~/src/solo\n') in r.stdout
         assert '~/src/acme/infra' in world.data()['hives']
 
     def test_forgets_the_use_links_of_a_removed_hive(self, world):
@@ -1094,6 +1094,227 @@ class TestMove:
         assert prunable(new / 'repo-1') == ['deleted']
         assert prunable(new / 'repo-1/.local/clone') == []
         assert prunable(elsewhere) == []
+
+
+class TestDefaultAccount:
+    DEFAULT_HOME = '~/.config/hive/accounts/default/{}'
+
+    def default_home(self, world, cli: str) -> Path:
+        return world.home / '.config/hive/accounts/default' / cli
+
+    @pytest.mark.parametrize('cli', ['claude', 'codex'])
+    def test_login_records_a_home_and_no_credential(self, world, cli):
+        out = world.ok('apiary', 'login', cli, '--default', stdin='the-token',
+                       cwd=world.home)   # outside any hive
+        assert world.data()['default_accounts'] == {
+            cli: {'home': self.DEFAULT_HOME.format(cli)}}
+        assert world.accounts() == {}
+        assert ((self.default_home(world, cli) / 'logged-in').read_text()
+                == 'the-token')
+        assert 'the-token' not in world.config.read_text() + out
+        assert out.splitlines()[-1].startswith(f'✓ The apiary default {cli}:')
+
+    @pytest.mark.parametrize('cli', ['claude', 'codex'])
+    def test_a_hive_without_its_own_account_uses_it(self, world, cli):
+        world.ok('apiary', 'login', cli, '--default')
+        world.ok('apiary', 'login', cli, '--hive', 'solo')
+        assert world.session(cli)['home'] == str(self.default_home(world, cli))
+        assert (world.session(cli, cwd=world.hives['solo'])['home']
+                == str(world.account_home('solo', cli)))
+
+    def test_is_per_cli(self, world):
+        world.ok('apiary', 'login', 'codex', '--default')
+        assert 'No claude account' in world.refused('claude')
+        assert world.session('codex')['home'] == str(
+            self.default_home(world, 'codex'))
+
+    def test_can_use_a_hives_account(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        out = world.ok('apiary', 'use', 'codex', 'solo', '--default')
+        assert out == '✓ The apiary default uses the codex account of ~/src/solo\n'
+        assert world.data()['default_accounts'] == {
+            'codex': {'use': '~/src/solo'}}
+        assert world.session('codex')['home'] == str(
+            world.account_home('solo', 'codex'))
+
+    def test_a_login_replaces_its_use(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        world.ok('apiary', 'use', 'codex', 'solo', '--default')
+        out = world.ok('apiary', 'login', 'codex', '--default')
+        assert 'No longer uses the account of ~/src/solo' in out
+        assert world.data()['default_accounts'] == {
+            'codex': {'home': self.DEFAULT_HOME.format('codex')}}
+
+    def test_use_refuses_while_it_has_a_login(self, world):
+        world.ok('apiary', 'login', 'claude', '--default')
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        before = world.config.read_bytes()
+        err = world.refused('apiary', 'use', 'claude', 'solo', '--default')
+        assert 'The apiary default has a claude login of its own' in err
+        assert 'hive apiary logout claude --default' in err
+        assert world.config.read_bytes() == before
+
+    def test_only_a_hives_own_account_can_be_used(self, world):
+        # Not the default through a hive that has none: that is a detour.
+        world.ok('apiary', 'login', 'claude', '--default')
+        before = world.config.read_bytes()
+        for cli, owner in (('claude', '--hive=globex/infra'),
+                           ('codex', '--default')):
+            err = world.refused('apiary', 'use', cli, 'solo', owner)
+            assert f'~/src/solo has no {cli} account of its own' in err
+            assert f'hive apiary login {cli} --hive ~/src/solo' in err
+        assert world.config.read_bytes() == before
+
+    def test_logout(self, world):
+        world.ok('apiary', 'login', 'claude', '--default')
+        out = world.ok('apiary', 'logout', 'claude', '--default')
+        assert out.startswith('✓ The apiary default logged out of claude\n')
+        assert not (self.default_home(world, 'claude') / 'logged-in').exists()
+        assert world.data()['default_accounts'] == {}
+        err = world.refused('claude')
+        assert 'No claude account for ~/src/acme/infra' in err
+        assert 'hive apiary login claude --default' in err
+
+    def test_logout_of_its_use(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        world.ok('apiary', 'use', 'codex', 'solo', '--default')
+        out = world.ok('apiary', 'logout', 'codex', '--default')
+        assert out == ('✓ The apiary default no longer uses the codex '
+                       'account of ~/src/solo\n')
+        assert (world.account_home('solo', 'codex') / 'logged-in').exists()
+
+    def test_logout_without_one(self, world):
+        err = world.refused('apiary', 'logout', 'claude', '--default')
+        assert 'The apiary default has no claude account' in err
+        err = world.refused('apiary', 'logout', 'claude')
+        assert '~/src/acme/infra has no claude account of its own' in err
+
+    def test_no_account_names_the_default_as_a_way_to_set_one(self, world):
+        err = world.refused('claude')
+        assert 'hive apiary login claude --hive ~/src/acme/infra' in err
+        assert 'Or set the default:       hive apiary login claude --default' in (
+            err)
+
+    def test_dead_login_names_it(self, world):
+        world.ok('apiary', 'login', 'claude', '--default')
+        (self.default_home(world, 'claude') / 'logged-in').unlink()
+        err = world.refused('claude')
+        assert 'The claude account of the apiary default is' in err
+        assert 'hive apiary login claude --default' in err
+
+    def test_a_hive_it_uses_cannot_log_out_or_leave(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        world.ok('apiary', 'use', 'claude', 'solo', '--default')
+        used_by = ('The claude account of ~/src/solo is used by:\n'
+                   '  the apiary default\n'
+                   "  Drop the default's use first: hive apiary logout "
+                   'claude --default\n')
+        assert used_by in world.refused('apiary', 'logout', 'claude',
+                                        '--hive', 'solo')
+        assert used_by in world.refused('apiary', 'remove',
+                                        str(world.hives['solo']))
+        shutil.rmtree(world.hives['solo'])
+        r = world.run('apiary', 'cleanup', cwd=world.home)
+        assert r.returncode == 1 and 'the apiary default' in r.stdout
+        assert '~/src/solo' in world.data()['hives']
+
+    def test_a_hive_and_the_default_borrowing_one_hive(self, world):
+        world.ok('apiary', 'login', 'claude', '--hive', 'solo')
+        world.ok('apiary', 'use', 'claude', 'solo')
+        world.ok('apiary', 'use', 'claude', 'solo', '--default')
+        err = world.refused('apiary', 'logout', 'claude', '--hive', 'solo')
+        assert err.splitlines()[1:3] == ['  ~/src/acme/infra',
+                                         '  the apiary default']
+        assert 'Traceback' not in world.run(
+            'apiary', 'remove', str(world.hives['solo'])).stderr
+
+    def test_a_broken_use_does_not_go_on_to_the_default(self, world):
+        # acme uses solo, which has no account of its own: a hand edit, or
+        # a logout racing a use. Not the default's login, by a detour.
+        world.ok('apiary', 'login', 'claude', '--default')
+        world.write({**world.data(), 'accounts': {
+            '~/src/acme/infra': {'claude': {'use': '~/src/solo'}}}})
+        err = world.refused('claude')
+        assert ('~/src/acme/infra uses the claude account of ~/src/solo, '
+                'which has none') in err
+        assert world.session('claude', cwd=world.hives['globex/infra'])[
+            'home'] == str(self.default_home(world, 'claude'))
+
+    @pytest.mark.parametrize('own', ['login', 'use'])
+    def test_logout_says_the_hive_now_uses_it(self, world, own):
+        world.ok('apiary', 'login', 'codex', '--default')
+        if own == 'login':
+            world.ok('apiary', 'login', 'codex')
+        else:
+            world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+            world.ok('apiary', 'use', 'codex', 'solo')
+        out = world.ok('apiary', 'logout', 'codex')
+        assert out.endswith('  It now uses the apiary default codex account\n')
+        world.ok('apiary', 'logout', 'codex', '--default')
+        world.ok('apiary', 'login', 'codex')
+        assert 'apiary default' not in world.ok('apiary', 'logout', 'codex')
+
+    def test_move_carries_its_use_along(self, world):
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        world.ok('apiary', 'use', 'codex', 'solo', '--default')
+        world.ok('apiary', 'move', 'solo', str(world.home / 'src' / 'solo-2'),
+                 cwd=world.home)
+        assert world.data()['default_accounts'] == {
+            'codex': {'use': '~/src/solo-2'}}
+        assert world.session('codex')['home'] == str(
+            world.account_home('solo-2', 'codex'))
+
+    def test_removing_hives_keeps_it(self, world):
+        world.ok('apiary', 'login', 'claude', '--default')
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        world.ok('apiary', 'use', 'codex', 'solo', '--hive', 'globex/infra')
+        before = world.data()['default_accounts']
+        world.ok('apiary', 'remove', str(world.hives['globex/infra']))
+        shutil.rmtree(world.hives['acme/infra'])
+        world.ok('apiary', 'cleanup', cwd=world.home)
+        assert world.data()['default_accounts'] == before
+        assert set(world.accounts()) == {'~/src/solo'}
+
+    def test_listing_puts_the_hives_on_it_under_its_account(self, world):
+        who = {'email': 'amy@example.com',
+               'orgName': "amy@example.com's Organization"}
+        world.ok('apiary', 'login', 'claude', '--default',
+                 FAKE_WHO=json.dumps(who))
+        world.login_as('solo', 'zed@example.com')
+        out = world.ok('apiary', 'accounts')
+        claude = out[:out.index('  codex')]
+        assert below(claude, '    ✓ amy@example.com') == [
+            '~/src/acme/infra', '~/src/globex/infra']
+        assert below(claude, '    ✓ zed@example.com') == ['~/src/solo']
+        assert 'none' not in claude
+        assert below(out[out.index('  codex'):], '      none') == [
+            '~/src/acme/infra', '~/src/globex/infra', '~/src/solo']
+
+    def test_listing_tells_an_unnamed_login_by_its_owner(self, world):
+        world.ok('apiary', 'login', 'codex', '--default')
+        world.ok('apiary', 'login', 'codex', '--hive', 'solo')
+        codex = rows(world.ok('apiary', 'accounts').split('  codex\n')[1])
+        assert codex == [
+            '✓ logged in using chatgpt (the apiary default)',
+            '~/src/acme/infra', '~/src/globex/infra',
+            '✓ logged in using chatgpt (~/src/solo)', '~/src/solo']
+
+    @pytest.mark.parametrize('default', [
+        [],
+        {'claude': 'x'},
+        {'claude': {}},
+        {'claude': {'home': 1}},
+        {'claude': {'token': 'x'}},
+        {'other': {'home': 'x'}},
+    ])
+    def test_malformed_default_is_refused(self, world, default):
+        world.write({**world.data(), 'default_accounts': default})
+        assert 'Invalid apiary config' in world.refused('claude')
+
+    def test_default_and_hive_together_are_a_usage_error(self, world):
+        r = world.run('apiary', 'login', 'claude', '--default', '--hive',
+                      'solo')
+        assert r.returncode == 2 and 'not allowed with' in r.stderr
 
 
 def rows(out: str) -> list[str]:
