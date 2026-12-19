@@ -3876,6 +3876,15 @@ _TMUX_DIR = Path('/tmp/hive-tmux')
 _TMUX_PANE_PATH = '#{?pane_current_path,#{pane_current_path},#{pane_start_path}}'
 _TMUX_NEW_PANE_PATH = '#{?pane_start_path,#{pane_start_path},#{pane_current_path}}'
 
+
+# How the generated hooks and bindings hand hive a session: by its id, which
+# hive targets it by (see _tmux_sessions). An id is `$` and digits. The shell
+# would expand `$3`, quoted with `"` or not, so tmux's `q:` escapes it to
+# `\$3`; every tmux that has `q:` (2.9 on) escapes a `$`. That is the only
+# escaping on those command lines: they carry nothing but ids and numbers
+# (see _tmux_value).
+_TMUX_SESSION_ARG = '#{q:session_id}'
+
 # Per-hive color palette, assigned by position in the apiary config.
 # `rgb`/`c256` drive the `--list` output and the HIVE_COLOR_* env vars; the
 # hex fields (`primary`, `background`, `foreground`, `inactive_bg`) drive the
@@ -4006,7 +4015,8 @@ def _tmux_sessions() -> list[tuple[str, str]]:
     """
     try:
         r = subprocess.run(
-            ['tmux', 'list-sessions', '-F', '#{session_id}\t#{session_name}'],
+            ['tmux', '-u', 'list-sessions', '-F',
+             '#{session_id}\t#{session_name}'],
             capture_output=True, text=True,
         )
     except FileNotFoundError:
@@ -4014,6 +4024,8 @@ def _tmux_sessions() -> list[tuple[str, str]]:
     if r.returncode != 0:
         return []
     # The name goes last: it can hold spaces, though never a tab or newline.
+    # `-u`: for a client it takes for non-UTF-8, tmux would print the tab
+    # as `_` (see _tmux_value).
     return [(sid, session) for sid, _, session
             in (line.partition('\t') for line in r.stdout.splitlines())]
 
@@ -4058,25 +4070,53 @@ def _sessions_of_hive(root: Path, sessions: list[tuple[str, str]]
             if _tmux_session_hive_root(sid) == ('set', root)]
 
 
-def _current_session(fmt: str = '#{session_name}') -> str | None:
-    """Return the current tmux session's name, or None if not inside tmux.
+def _tmux_session(target: str | None = None) -> tuple[str, str] | None:
+    """Return (id, name) of the current tmux session, or None outside tmux.
 
-    `fmt` picks another field of it: `#{session_id}` for its id.
+    Given `target`, a session's id, return that session's instead, or None
+    if there is no such session. Target the session by the id (see
+    _tmux_sessions); the name is only for showing.
     """
-    if not os.environ.get('TMUX'):
+    if target is None and not os.environ.get('TMUX'):
         return None
+    where = [] if target is None else ['-t', target]
     try:
         r = subprocess.run(
-            ['tmux', 'display-message', '-p', fmt],
+            ['tmux', 'display-message', '-p', *where,
+             '#{session_id}\t#{session_name}'],
             capture_output=True, text=True,
         )
     except FileNotFoundError:
         return None
-    return r.stdout.strip() if r.returncode == 0 else None
+    if r.returncode != 0:
+        return None
+    sid, _, name = r.stdout.rstrip('\n').partition('\t')
+    return (sid, name) if sid.startswith('$') else None
+
+
+def _tmux_value(target: str, fmt: str) -> str | None:
+    """Expand tmux format `fmt` for `target`, an id; None if tmux cannot.
+
+    The generated hooks and bindings hand hive only ids (see
+    _generate_tmux_config), so hive reads a pane's directory or a session's
+    name here, never through a shell. `-u` stops tmux from turning a
+    newline, tab or non-ASCII character into `_`, which it does for a
+    client it takes for non-UTF-8: the value comes back as tmux has it.
+    Only the newline tmux ends its output with is dropped.
+    """
+    try:
+        r = subprocess.run(
+            ['tmux', '-u', 'display-message', '-p', '-t', target, fmt],
+            capture_output=True)
+    except FileNotFoundError:
+        return None
+    if r.returncode != 0:
+        return None
+    return os.fsdecode(r.stdout.removesuffix(b'\n'))
 
 
 def _windows_in_session(session: str) -> list[str]:
-    """Return the pane paths of every window in a session.
+    """Return the pane paths of every window in session `session` (its id).
 
     A pane whose current directory tmux cannot read is reported at the
     directory it was opened in, so the workspace picker never takes that
@@ -4084,7 +4124,7 @@ def _windows_in_session(session: str) -> list[str]:
     """
     try:
         r = subprocess.run(
-            ['tmux', 'list-windows', '-t', f'={session}',
+            ['tmux', 'list-windows', '-t', session,
              '-F', _TMUX_PANE_PATH],
             capture_output=True, text=True,
         )
@@ -4151,6 +4191,16 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
     """
     name = _short_name(hive)
     hive_root = str(hive.resolve())
+    # The hooks, the bindings and status-right's `#()` run their command
+    # lines through the shell once tmux expands them. They pass hive only
+    # ids tmux makes and numbers; hive reads a path or a name itself (see
+    # _tmux_value). Before tmux 3.8 `q:` leaves a newline, tab, `{` or `}`
+    # unescaped, so a directory name on one of these lines could run
+    # commands there.
+    session = _TMUX_SESSION_ARG
+    # `--client=`: the client name, a tty path or `client-<pid>`, is empty
+    # only with no client, and must not leave `--client` without a value.
+    popup = 'hive tmux popup --client=#{client_name} --pane=#{pane_id}'
     lines = [
         f'# Generated tmux config for hive: {name}',
         f'# Color theme: {color["name"]}',
@@ -4176,9 +4226,10 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         'set status-right-length 60',
         'set status-right "'
         '#{?@hive_turn_pair_line, #{@hive_turn_pair_line},}'
-        ' #(hive tmux status-context '
-        '\\"#{pane_current_path}\\" \\"#{client_width}\\" '
-        '\\"#{session_name}\\" \\"#{session_windows}\\")'
+        # The pane's id makes the command's text change with the window,
+        # which is what makes tmux rerun it at once on a switch.
+        f' #(hive tmux status-context {session} #{{pane_id}}'
+        ' #{client_width})'
         '%H:%M PT "',
         '',
         '# Window naming',
@@ -4188,10 +4239,13 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         '# Window label and user-paced turn update hooks (session-scoped)',
         '# A new window is labeled from the directory it was opened in: its',
         '# process may not have reached that directory when the hook runs.',
-        'set-hook after-new-window   "run-shell -b \'hive tmux label-window \\"'
-        + _TMUX_NEW_PANE_PATH + '\\" \\"#{window_id}\\"\'"',
-        'set-hook after-select-window "run-shell -b \'hive tmux label-window \\"#{pane_current_path}\\" \\"#{window_id}\\"; hive tmux turn-refresh \\"#{session_name}\\" --if-idle >/dev/null\'"',
-        'set-hook after-select-pane   "run-shell -b \'hive tmux label-window \\"#{pane_current_path}\\" \\"#{window_id}\\"\'"',
+        'set-hook after-new-window   "run-shell -b '
+        '\'hive tmux label-window --new #{window_id}\'"',
+        'set-hook after-select-window "run-shell -b '
+        '\'hive tmux label-window #{window_id};'
+        f' hive tmux turn-refresh {session} --if-idle >/dev/null\'"',
+        'set-hook after-select-pane   "run-shell -b '
+        '\'hive tmux label-window #{window_id}\'"',
         '',
         '# Keybindings — tmux keybindings are global (not session-scoped), so',
         '# every hive-specific binding guards on $HIVE_ROOT and falls back to',
@@ -4206,8 +4260,8 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         'if [ -n "$HIVE_NAME" ]; then'
         '  CONF="/tmp/hive-tmux/$HIVE_NAME.conf";'
         '  [ -f "$CONF" ] && tmux source-file "$CONF" &&'
-        '    hive tmux turn-refresh "#{session_name}" >/dev/null &&'
-        '    hive tmux refresh-labels "#{session_name}" &&'
+        f'    hive tmux turn-refresh {session} >/dev/null &&'
+        f'    hive tmux refresh-labels {session} &&'
         '    tmux display-message "Reloaded: $CONF"'
         '    || tmux display-message "Reload failed: $CONF";'
         'else'
@@ -4233,7 +4287,7 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         '# backtick + a: run-dsl status popup (hive only)',
         'bind a run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive tmux runs --hive-root "$HIVE_ROOT";'
+        f'  {popup} hive tmux runs --hive-root "$HIVE_ROOT";'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
@@ -4241,7 +4295,7 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         '# backtick + p: implementer/reviewer turn pairs (hive only)',
         'bind p run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive tmux pairs "#{session_name}";'
+        f'  {popup} hive tmux pairs {session};'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
@@ -4250,21 +4304,21 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         'bind g run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
         '  tmux display-message "Hive: fetching status..." &&'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive --color status --compact;'
+        f'  {popup} hive --color status --compact;'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
         'bind G run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
         '  tmux display-message "Hive: pulling repos..." &&'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive --color pull --compact;'
+        f'  {popup} hive --color pull --compact;'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
         'bind C-g run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
         '  tmux display-message "Hive: pulling + pushing repos..." &&'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive --color pull --compact --push;'
+        f'  {popup} hive --color pull --compact --push;'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
@@ -4272,8 +4326,8 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         '# backtick + R: force-refresh all window labels (hive only)',
         'bind R run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
-        '  hive tmux turn-refresh "#{session_name}" --bust-cache >/dev/null &&'
-        '    hive tmux refresh-labels "#{session_name}" &&'
+        f'  hive tmux turn-refresh {session} --bust-cache >/dev/null &&'
+        f'    hive tmux refresh-labels {session} &&'
         '    tmux display-message "Labels refreshed" ||'
         '    tmux display-message "Label refresh failed";'
         'else'
@@ -4375,6 +4429,23 @@ def _branch_field_width(client_width: str, session_name: str,
         if available >= field_width:
             return field_width
     return 0
+
+
+def _tmux_session_status_context(session: str, pane: str | None,
+                                 client_width: str = '') -> None:
+    """status-context for session `session` and its pane `pane`, by id.
+
+    status-right passes only the ids and the client's width (see
+    _generate_tmux_config); the rest is read from tmux. `client_width` is
+    empty when no client asks. Without `pane`, from a config that passed
+    none, the session's active pane is read.
+    """
+    rest = _tmux_value(session, '#{session_windows}\t#{session_name}')
+    pane_path = _tmux_value(pane or session, '#{pane_current_path}')
+    if rest is None or pane_path is None:
+        return
+    window_count, _, name = rest.partition('\t')
+    _tmux_status_context(pane_path, client_width, name, window_count)
 
 
 def _tmux_status_context(pane_path: str, client_width: str,
@@ -5119,7 +5190,11 @@ def _lookup_turn_pr(repo_path: Path, pair_key: tuple[str, str],
 
 
 def _collect_turn_windows(session: str) -> list[_TurnWindow] | None:
-    """Read the active pane facts for every window in one tmux session."""
+    """Read the active pane facts for every window in one tmux session.
+
+    `session` is the session's id, as every turn helper takes it (see
+    _tmux_sessions).
+    """
     fmt = '\t'.join((
         '#{window_id}', '#{window_index}', '#{pane_id}', '#{pane_pid}',
         '#{pane_tty}', '#{pane_current_path}', '#{pane_current_command}',
@@ -5476,18 +5551,19 @@ def _turn_pair_line(snapshot: dict) -> str:
 
 
 def _set_turn_session_line(session: str, line: str) -> None:
-    """Update the cached status line only when its value changed."""
-    # Exact target: a session renamed to `1` would otherwise be read as
-    # window index 1 of whichever session tmux takes as current.
-    target = f'={session}:'
+    """Update the cached status line only when its value changed.
+
+    `session` is the session's id: it names that session alone, whatever
+    the session is called (`1`, `$work`).
+    """
     current = subprocess.run(
-        ['tmux', 'show-option', '-t', target, '-v', '@hive_turn_pair_line'],
+        ['tmux', 'show-option', '-t', session, '-v', '@hive_turn_pair_line'],
         capture_output=True, text=True)
     current_line = current.stdout.rstrip('\n') if current.returncode == 0 else None
     if current_line == line:
         return
     subprocess.run(
-        ['tmux', 'set-option', '-t', target, '@hive_turn_pair_line', line],
+        ['tmux', 'set-option', '-t', session, '@hive_turn_pair_line', line],
         capture_output=True)
 
 
@@ -5593,16 +5669,20 @@ def _turn_handoff_source(windows: list[_TurnWindow],
 
 
 def _tmux_pairs(session: str | None = None) -> bool:
-    """Print a detailed, freshly evaluated pair table for one session."""
-    session = session or _current_session()
-    if not session:
+    """Print a detailed, freshly evaluated pair table for one session.
+
+    `session` is the session's id; without one, the current session's.
+    """
+    found = _tmux_session(session or None)
+    if found is None:
         return False
+    session, name = found
     snapshot = _build_turn_session(session)
     if snapshot is None:
         return False
     _apply_turn_session(snapshot)
     _set_turn_session_line(session, _turn_pair_line(snapshot))
-    print(f'Turn pairs in {_turn_bounded_text(session)}')
+    print(f'Turn pairs in {_turn_bounded_text(name)}')
     print()
     grouped_ids = {
         window.window_id for windows in snapshot['groups'].values()
@@ -5667,7 +5747,7 @@ def _tmux_role(role: str) -> bool:
     try:
         result = subprocess.run(
             ['tmux', 'display-message', '-p',
-             '#{session_name}\t#{window_id}\t#{pane_current_path}'],
+             '#{session_id}\t#{window_id}\t#{pane_current_path}'],
             capture_output=True, text=True, timeout=1.0)
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -6065,9 +6145,10 @@ def _set_tmux_window_status(window_id: str, run_suffix: str) -> None:
 def _tmux_refresh_labels(session: str) -> bool:
     """Refresh every window in one session; return false if it cannot be read.
 
-    `_tmux_start` runs this on windows it opened a moment before, so a pane
-    whose directory tmux cannot read yet is labeled from where it was
-    opened (see _TMUX_PANE_PATH).
+    `session` is the session's id (see _tmux_sessions). `_tmux_start` runs
+    this on windows it opened a moment before, so a pane whose directory
+    tmux cannot read yet is labeled from where it was opened (see
+    _TMUX_PANE_PATH).
     """
     if not session:
         return False
@@ -6094,7 +6175,13 @@ def cmd_tmux(args: argparse.Namespace) -> None:
 
     # Hidden helper actions, invoked by the generated tmux config.
     if action == 'label-window':
-        _tmux_label_window(args.pane_path, args.window_id)
+        pane_path = args.pane_path
+        if pane_path is None:
+            # The hooks pass only the window's id (a config written before
+            # #73 passes the directory first): read its pane's directory.
+            fmt = _TMUX_NEW_PANE_PATH if args.new else _TMUX_PANE_PATH
+            pane_path = _tmux_value(args.window_id, fmt) or ''
+        _tmux_label_window(pane_path, args.window_id)
         return
     if action == 'refresh-labels':
         if not _tmux_refresh_labels(args.session):
@@ -6116,8 +6203,17 @@ def cmd_tmux(args: argparse.Namespace) -> None:
             sys.exit(1)
         return
     if action == 'status-context':
-        _tmux_status_context(args.pane_path, args.client_width,
-                             args.session_name, args.window_count)
+        values = args.values
+        if len(values) == 4:
+            # A config written before #73: PANE_PATH CLIENT_WIDTH
+            # SESSION_NAME WINDOW_COUNT.
+            _tmux_status_context(*values)
+        elif len(values) in (2, 3) and values[1].startswith('%'):
+            # SESSION_ID PANE_ID [CLIENT_WIDTH]
+            _tmux_session_status_context(*values)
+        elif len(values) <= 2:
+            # SESSION_ID [CLIENT_WIDTH], from a config without the pane.
+            _tmux_session_status_context(values[0], None, *values[1:])
         return
     if action == 'git-sync':
         _tmux_git_sync(args.pane_path)
@@ -6252,16 +6348,11 @@ def _tmux_restyle() -> None:
     already exist keep the values they started with.
     """
     mode = _appearance_mode()
-    r = subprocess.run(['tmux', 'list-sessions', '-F', '#{session_name}'],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        return
     rewritten: set[str] = set()
-    for session in r.stdout.splitlines():
-        # Exact targets, so a renamed session (`1`, say) is never mistaken
-        # for a window of another one.
+    # By id, so a session is found whatever it is called (`1`, `$work`).
+    for session, _ in _tmux_sessions():
         env = subprocess.run(
-            ['tmux', 'show-environment', '-t', f'={session}', 'HIVE_ROOT'],
+            ['tmux', 'show-environment', '-t', session, 'HIVE_ROOT'],
             capture_output=True, text=True)
         if env.returncode != 0 or '=' not in env.stdout:
             continue
@@ -6271,10 +6362,10 @@ def _tmux_restyle() -> None:
             _write_tmux_config(hive, color)
             rewritten.add(_short_name(hive))
         for _, opt, val in _style_option_pairs(color):
-            subprocess.run(['tmux', 'set', '-t', f'={session}:', opt, val])
-        subprocess.run(['tmux', 'set-environment', '-t', f'={session}',
+            subprocess.run(['tmux', 'set', '-t', session, opt, val])
+        subprocess.run(['tmux', 'set-environment', '-t', session,
                         'HIVE_COLOR_RGB', color['rgb']])
-        subprocess.run(['tmux', 'set-environment', '-t', f'={session}',
+        subprocess.run(['tmux', 'set-environment', '-t', session,
                         'HIVE_COLOR_256', color['c256']])
 
 
@@ -6309,8 +6400,9 @@ def _tmux_start(hive: Path, color: dict, new_window: bool) -> bool:
     whatever it is called. `new_window` only ever adds a window to such a
     session: anywhere else it says why and returns False, without making a
     session; it also returns False when tmux could not open the window.
-    Starting a session ends by attaching to it, which replaces this process;
-    every other path returns True.
+    Starting a session ends by attaching to it, which replaces this process,
+    or returns False when tmux could not make it; every other path returns
+    True.
     """
     name = _short_name(hive)
     root = hive.resolve()
@@ -6319,28 +6411,28 @@ def _tmux_start(hive: Path, color: dict, new_window: bool) -> bool:
         number = _workspace_number(ws.name) if ws is not None else None
         return _tmux_env_args(hive, name, color, number)
 
-    current = _current_session()
-    state, owner = (_tmux_session_hive_root(f'={current}')
+    # Every session is targeted by its id, and named only in the output
+    # (see _tmux_sessions): so `1` or `$work` is still found.
+    here = _tmux_session()
+    current, shown = here if here is not None else (None, None)
+    state, owner = (_tmux_session_hive_root(current)
                     if current is not None else ('unset', None))
     in_hive = state == 'set' and owner == root
 
     if new_window:
         if not in_hive:
-            _refuse_new_window(name, current, state, owner)
+            _refuse_new_window(name, shown, state, owner)
             return False
-        # Exact target: a session renamed to `1` would otherwise be read
-        # as window index 1.
-        target = f'={current}:'
         workspaces = _discover_workspaces(hive)
         used = _used_workspaces(current, workspaces)
         # Every workspace already windowed: open one in the hive root.
         ws = next((w for w in workspaces if w not in used), None)
-        opened = subprocess.run(['tmux', 'new-window', '-t', target,
+        opened = subprocess.run(['tmux', 'new-window', '-t', f'{current}:',
                                  '-c', str(ws or hive), *_env(ws)])
         return opened.returncode == 0
 
     if in_hive:
-        print(f'Already in {name} session: {current}')
+        print(f'Already in {name} session: {shown}')
         print('Use backtick+c for a new window, or detach first.')
         return True
 
@@ -6353,25 +6445,36 @@ def _tmux_start(hive: Path, color: dict, new_window: bool) -> bool:
     start_dir = str(first_ws) if first_ws else str(hive)
 
     members = _sessions_of_hive(root, sessions)
+    # -P prints the new session's id, the one target for it from here on:
+    # its name is the hive's, which can start with `$` too.
+    new_session = ['tmux', 'new-session', '-d', '-P', '-F', '#{session_id}']
     if members:
         # Join the existing group — windows are shared, so don't recreate them.
-        subprocess.run(['tmux', 'new-session', '-d', '-t', members[0][0],
-                        '-s', session_name])
+        made = subprocess.run([*new_session, '-t', members[0][0],
+                               '-s', session_name],
+                              stdout=subprocess.PIPE, text=True)
     else:
-        subprocess.run(['tmux', 'new-session', '-d', '-s', session_name,
-                        '-c', start_dir, *_env(first_ws)])
+        made = subprocess.run([*new_session, '-s', session_name,
+                               '-c', start_dir, *_env(first_ws)],
+                              stdout=subprocess.PIPE, text=True)
+    session = made.stdout.strip()
+    if made.returncode != 0 or not session:
+        print(f'{CROSS()} Could not start tmux session {session_name}.',
+              file=sys.stderr)
+        return False
+    if not members:
         for ws in workspaces[1:]:
-            subprocess.run(['tmux', 'new-window', '-t', session_name,
+            subprocess.run(['tmux', 'new-window', '-t', f'{session}:',
                             '-c', str(ws), *_env(ws)])
 
-    subprocess.run(['tmux', 'source-file', '-t', session_name, str(config_path)])
+    subprocess.run(['tmux', 'source-file', '-t', session, str(config_path)])
 
-    _tmux_refresh_labels(session_name)
-    _tmux_turn_refresh(session_name, print_line=False)
+    _tmux_refresh_labels(session)
+    _tmux_turn_refresh(session, print_line=False)
 
-    subprocess.run(['tmux', 'select-window', '-t', f'{session_name}:1'],
+    subprocess.run(['tmux', 'select-window', '-t', f'{session}:1'],
                    capture_output=True)
-    os.execlp('tmux', 'tmux', 'attach-session', '-t', session_name)
+    os.execlp('tmux', 'tmux', 'attach-session', '-t', session)
 
 
 def _tmux_no_server(stderr: str) -> bool:
@@ -6385,8 +6488,8 @@ def _tmux_no_server(stderr: str) -> bool:
 def _tmux_session_hive_root(target: str) -> tuple[str, Path | None]:
     """Read the HIVE_ROOT of the session tmux target `target` names.
 
-    `target` is the session's id (`$3`, see _tmux_sessions), or `=name` for
-    one only known by name. Returns (state, root).
+    `target` is the session's id (`$3`, see _tmux_sessions). Returns
+    (state, root).
 
     Every session `hive tmux` makes has HIVE_ROOT in its session
     environment, set to the hive's absolute path. The state is:
@@ -6435,7 +6538,7 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
     name = _short_name(hive)
     root = hive.resolve()
     r = subprocess.run(
-        ['tmux', 'list-sessions', '-F',
+        ['tmux', '-u', 'list-sessions', '-F',
          '#{session_id}\t#{session_attached}\t#{session_name}'],
         capture_output=True, text=True)
     if r.returncode != 0:
@@ -6482,7 +6585,8 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
         return True
 
     r = subprocess.run(
-        ['tmux', 'list-windows', '-a', '-F', '#{session_id}\t#{window_id}'],
+        ['tmux', '-u', 'list-windows', '-a', '-F',
+         '#{session_id}\t#{window_id}'],
         capture_output=True, text=True)
     if r.returncode != 0:
         print(f'{CROSS()} Could not list tmux windows: {r.stderr.strip()}',
@@ -6542,7 +6646,8 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
               f'restart?', file=sys.stderr)
         return False
 
-    current = _current_session('#{session_id}')
+    here = _tmux_session()
+    current = here[0] if here is not None else None
     others = [s for s in targets if s != current]
     failed = False
     for sid in others:
@@ -6667,6 +6772,10 @@ def _tmux_popup(cwd: str | None, command: list[str],
              'hive tmux popup: no command'],
             capture_output=True)
         return
+
+    if cwd is None and pane:
+        # The bindings pass only the pane's id (see _generate_tmux_config).
+        cwd = _tmux_value(pane, _TMUX_PANE_PATH) or None
 
     import tempfile
     fd, tmpname = tempfile.mkstemp(prefix='hive-tmux-popup.')
@@ -6905,8 +7014,13 @@ def main():
     tmux_sub = tmux_parser.add_subparsers(dest='tmux_action')
     # Hidden helper actions, invoked by the generated tmux config.
     tmux_label = tmux_sub.add_parser('label-window')
-    tmux_label.add_argument('pane_path')
+    # The hooks pass only WINDOW_ID; a config written before #73 passes the
+    # pane's directory first.
+    tmux_label.add_argument('pane_path', nargs='?')
     tmux_label.add_argument('window_id')
+    tmux_label.add_argument(
+        '--new', action='store_true',
+        help='Label from the directory the pane was opened in')
     tmux_refresh = tmux_sub.add_parser('refresh-labels')
     tmux_refresh.add_argument('session')
     tmux_turn = tmux_sub.add_parser('turn-refresh')
@@ -6919,10 +7033,9 @@ def main():
     tmux_role.add_argument(
         'role', choices=('implementer', 'reviewer', 'clear'))
     tmux_context = tmux_sub.add_parser('status-context')
-    tmux_context.add_argument('pane_path')
-    tmux_context.add_argument('client_width')
-    tmux_context.add_argument('session_name')
-    tmux_context.add_argument('window_count')
+    # SESSION_ID PANE_ID [CLIENT_WIDTH]; older configs pass SESSION_ID
+    # [CLIENT_WIDTH], or PANE_PATH CLIENT_WIDTH SESSION_NAME WINDOW_COUNT.
+    tmux_context.add_argument('values', nargs='+')
     tmux_gitsync = tmux_sub.add_parser('git-sync')
     tmux_gitsync.add_argument('pane_path')
     tmux_popup = tmux_sub.add_parser('popup')

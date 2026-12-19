@@ -879,7 +879,8 @@ class TestCleanup:
 FAKE_TMUX = r"""#!{python}
 import os, sys
 args = sys.argv[1:]
-if args == ['list-sessions', '-F', '#{{session_id}}\t#{{session_name}}']:
+if args == ['-u', 'list-sessions', '-F',
+            '#{{session_id}}\t#{{session_name}}']:
     print('$0\t$busy')
 elif args[:1] == ['show-environment'] and args[2] == '$0':
     print('HIVE_ROOT=' + os.environ['FAKE_HIVE_ROOT'])
