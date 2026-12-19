@@ -3574,6 +3574,19 @@ def cmd_local(args: argparse.Namespace) -> None:
 
 _TMUX_DIR = Path('/tmp/hive-tmux')
 
+# A tmux pane's directory, as tmux formats. tmux reads #{pane_current_path}
+# from the pane's process, so it is empty for a dead pane; and before tmux
+# 3.7 a pane opened a moment ago can show no directory, or the tmux server's
+# own, until its process gets going (tmux 3.7 CHANGES: "Fix a race between
+# fork and pane_current_path"). #{pane_start_path} (tmux 3.3+) is the
+# directory the pane was opened in, fixed when tmux opens it.
+#
+# _TMUX_PANE_PATH: where the pane is now, or where it was opened when tmux
+# cannot say. _TMUX_NEW_PANE_PATH: where a pane opened a moment ago was
+# opened; tmux before 3.3 has no start path, so it falls back to the current.
+_TMUX_PANE_PATH = '#{?pane_current_path,#{pane_current_path},#{pane_start_path}}'
+_TMUX_NEW_PANE_PATH = '#{?pane_start_path,#{pane_start_path},#{pane_current_path}}'
+
 # Per-hive color palette, assigned by position in the apiary config.
 # `rgb`/`c256` drive the `--list` output and the HIVE_COLOR_* env vars; the
 # hex fields (`primary`, `background`, `foreground`, `inactive_bg`) drive the
@@ -3761,11 +3774,16 @@ def _current_session() -> str | None:
 
 
 def _windows_in_session(session: str) -> list[str]:
-    """Return the pane paths of every window in a session."""
+    """Return the pane paths of every window in a session.
+
+    A pane whose current directory tmux cannot read is reported at the
+    directory it was opened in, so the workspace picker never takes that
+    window's workspace for a free one (see _TMUX_PANE_PATH).
+    """
     try:
         r = subprocess.run(
             ['tmux', 'list-windows', '-t', f'={session}',
-             '-F', '#{pane_current_path}'],
+             '-F', _TMUX_PANE_PATH],
             capture_output=True, text=True,
         )
     except FileNotFoundError:
@@ -3866,7 +3884,10 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         'set allow-rename off',
         '',
         '# Window label and user-paced turn update hooks (session-scoped)',
-        'set-hook after-new-window   "run-shell -b \'hive tmux label-window \\"#{pane_current_path}\\" \\"#{window_id}\\"\'"',
+        '# A new window is labeled from the directory it was opened in: its',
+        '# process may not have reached that directory when the hook runs.',
+        'set-hook after-new-window   "run-shell -b \'hive tmux label-window \\"'
+        + _TMUX_NEW_PANE_PATH + '\\" \\"#{window_id}\\"\'"',
         'set-hook after-select-window "run-shell -b \'hive tmux label-window \\"#{pane_current_path}\\" \\"#{window_id}\\"; hive tmux turn-refresh \\"#{session_name}\\" --if-idle >/dev/null\'"',
         'set-hook after-select-pane   "run-shell -b \'hive tmux label-window \\"#{pane_current_path}\\" \\"#{window_id}\\"\'"',
         '',
@@ -5750,12 +5771,17 @@ def _set_tmux_window_status(window_id: str, run_suffix: str) -> None:
 
 
 def _tmux_refresh_labels(session: str) -> bool:
-    """Refresh every window in one session; return false if it cannot be read."""
+    """Refresh every window in one session; return false if it cannot be read.
+
+    `_tmux_start` runs this on windows it opened a moment before, so a pane
+    whose directory tmux cannot read yet is labeled from where it was
+    opened (see _TMUX_PANE_PATH).
+    """
     if not session:
         return False
     r = subprocess.run(
         ['tmux', 'list-windows', '-t', session,
-         '-F', '#{window_id}\t#{pane_current_path}'],
+         '-F', f'#{{window_id}}\t{_TMUX_PANE_PATH}'],
         capture_output=True, text=True)
     if r.returncode != 0:
         return False

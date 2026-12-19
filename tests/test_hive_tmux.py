@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -181,6 +183,15 @@ class TestGenerateTmuxConfig:
                 in hooks['after-select-window'])
         assert 'turn-refresh' not in hooks['after-select-pane']
         assert 'turn-refresh' not in hooks['after-new-window']
+
+    def test_new_window_is_labeled_from_where_it_was_opened(self, fake_hive):
+        # The hook runs as the new pane's process starts, before tmux 3.7
+        # may see it in its directory (TestPanePathTmuxProbe).
+        conf = hive._generate_tmux_config(fake_hive, hive._SHELL_PALETTE[0])
+        hooks = {line.split(' ', 2)[1]: line for line in conf.splitlines()
+                 if line.startswith('set-hook after-')}
+        assert (f'label-window \\"{hive._TMUX_NEW_PANE_PATH}\\" '
+                '\\"#{window_id}\\"' in hooks['after-new-window'])
 
     def test_window_formats_compose_run_and_turn_suffixes(self):
         assert '@hive_run_suffix' in hive._WINDOW_STATUS_FORMAT
@@ -2497,16 +2508,63 @@ class TestTmuxStartCli:
         assert start.call_args.kwargs == {'new_window': True}
 
 
-# --- tmux-backed probe -------------------------------------------------------
+# --- tmux-backed probes ------------------------------------------------------
+
+# The ceiling on a probe's wait for tmux's background work: a hook or
+# `run-shell` starting `hive` cold, or a new pane's process starting. A wait
+# returns as soon as its condition holds, so a passing run stays fast; this
+# only bounds how long a failing one takes. It also bounds each tmux command.
+_PROBE_DEADLINE = 10.0
+
+
+def _wait_until(observe, ready, deadline=_PROBE_DEADLINE):
+    """Call `observe()` until `ready()` accepts what it saw; return that.
+
+    Gives up after `deadline` seconds and returns the last observation, so
+    the caller's own assertion fails showing what tmux reported.
+    """
+    give_up = time.monotonic() + deadline
+    while True:
+        seen = observe()
+        if ready(seen) or time.monotonic() >= give_up:
+            return seen
+        time.sleep(0.02)
+
+
+@pytest.fixture
+def tmux_probe():
+    """Run tmux commands against a private server that this test owns.
+
+    The server's socket is in a fresh directory under /tmp, because pytest's
+    tmp_path can pass the 104-byte socket path limit on macOS. `-f
+    /dev/null` keeps the developer's own tmux config out of the server.
+    Teardown kills the server and removes the directory, pass or fail.
+    """
+    socket_dir = Path(tempfile.mkdtemp(prefix='hive-probe-', dir='/tmp'))
+    socket = socket_dir / 'sock'
+
+    def tmux(*argv, check=True, env=None):
+        return subprocess.run(
+            ['tmux', '-S', str(socket), '-f', os.devnull, *argv],
+            check=check, capture_output=True, text=True, env=env,
+            timeout=_PROBE_DEADLINE)
+
+    try:
+        yield tmux
+    finally:
+        try:
+            subprocess.run(['tmux', '-S', str(socket), 'kill-server'],
+                           capture_output=True, timeout=_PROBE_DEADLINE)
+        finally:
+            shutil.rmtree(socket_dir, ignore_errors=True)
 
 
 @pytest.mark.skipif(shutil.which('tmux') is None, reason='tmux not installed')
 class TestRenamedSessionTmuxProbe:
     def test_backtick_c_opens_a_window_in_a_renamed_session(
-            self, fake_hive, tmp_path):
+            self, fake_hive, tmp_path, tmux_probe):
         # The real backtick+c command, run by a real tmux in a hive session
         # renamed to `1` (which a bare `-t 1` would read as window index 1).
-        socket = f'hive-renamed-{os.getpid()}-{time.time_ns()}'
         probe_home = tmp_path / 'home'
         (probe_home / '.tmux').mkdir(parents=True)
         (probe_home / '.tmux' / 'tmux.conf').touch()
@@ -2527,32 +2585,104 @@ class TestRenamedSessionTmuxProbe:
         backtick_c = bind_c[bind_c.index("'") + 1:bind_c.rindex("'")]
 
         def tmux(*argv, check=True):
-            return subprocess.run(['tmux', '-L', socket, *argv], check=check,
-                                  capture_output=True, text=True,
-                                  env=probe_env)
+            return tmux_probe(*argv, check=check, env=probe_env)
 
-        try:
-            tmux('new-session', '-d', '-s', 'infra-0',
-                 '-c', str(fake_hive / 'widget-1'))
-            tmux('source-file', '-t', 'infra-0', str(config))
-            tmux('rename-session', '-t', '=infra-0', '1')
-            ran = tmux('run-shell', '-t', '=1:', backtick_c, check=False)
-            assert ran.returncode == 0, (ran.stdout, ran.stderr)
-            sessions = tmux('list-sessions', '-F', '#{session_name}')
-            assert sessions.stdout.split() == ['1']
+        def pane_paths():
             panes = tmux('list-windows', '-t', '=1',
                          '-F', '#{pane_current_path}').stdout.split('\n')
-            assert [Path(p).resolve() for p in panes if p] == [
-                (fake_hive / f'widget-{n}').resolve() for n in (1, 2)]
-        finally:
-            subprocess.run(['tmux', '-L', socket, 'kill-server'],
-                           capture_output=True, env=probe_env)
+            return [Path(p).resolve() for p in panes if p]
+
+        widgets = [(fake_hive / f'widget-{n}').resolve() for n in (1, 2)]
+        tmux('new-session', '-d', '-s', 'infra-0',
+             '-c', str(fake_hive / 'widget-1'))
+        tmux('source-file', '-t', 'infra-0', str(config))
+        tmux('rename-session', '-t', '=infra-0', '1')
+        # backtick+c picks the first workspace no window's pane is in. Before
+        # tmux 3.7 a new pane can report no directory, or the tmux server's,
+        # until its process is in widget-1, so wait for that first.
+        first = _wait_until(pane_paths, lambda seen: seen == widgets[:1])
+        assert first == widgets[:1], 'the first window never reached widget-1'
+        ran = tmux('run-shell', '-t', '=1:', backtick_c, check=False)
+        assert ran.returncode == 0, (ran.stdout, ran.stderr)
+        sessions = tmux('list-sessions', '-F', '#{session_name}')
+        assert sessions.stdout.split() == ['1']
+        # The window backtick+c opened can lag the same way.
+        panes = _wait_until(pane_paths, lambda seen: seen == widgets)
+        assert panes == widgets
+
+
+@pytest.mark.skipif(shutil.which('tmux') is None, reason='tmux not installed')
+class TestPanePathTmuxProbe:
+    """tmux's pane path formats, as hive reads them (_TMUX_PANE_PATH)."""
+
+    @staticmethod
+    def _dead_pane_in_widget_1(fake_hive, tmux_probe):
+        """Open session `probe` on one pane, in widget-1, that has exited.
+
+        tmux reports no current path for a dead pane, as tmux before 3.7
+        can for a new one whose process has not started. Returns the TMUX
+        value that points hive at the probe server.
+        """
+        tmux_probe('set-option', '-g', 'remain-on-exit', 'on', ';',
+                   'new-session', '-d', '-s', 'probe',
+                   '-c', str(fake_hive / 'widget-1'), 'exit 0')
+        dead = _wait_until(
+            lambda: tmux_probe('display-message', '-p', '-t', '=probe:',
+                               '#{pane_dead}').stdout.strip(),
+            lambda seen: seen == '1')
+        assert dead == '1', 'the pane never exited'
+        socket_path = tmux_probe('display-message', '-p', '-t', '=probe:',
+                                 '#{socket_path}').stdout.strip()
+        return f'{socket_path},0,0'
+
+    def test_picker_counts_a_dead_pane_where_it_was_opened(
+            self, fake_hive, tmux_probe):
+        tmux_env = self._dead_pane_in_widget_1(fake_hive, tmux_probe)
+
+        with patch.dict(os.environ, {'TMUX': tmux_env}):
+            used = hive._used_workspaces(
+                'probe', hive._discover_workspaces(fake_hive))
+
+        assert used == {fake_hive / 'widget-1'}
+
+    def test_refresh_labels_a_dead_pane_from_where_it_was_opened(
+            self, fake_hive, tmux_probe):
+        tmux_env = self._dead_pane_in_widget_1(fake_hive, tmux_probe)
+
+        with patch.dict(os.environ, {'TMUX': tmux_env}):
+            assert hive._tmux_refresh_labels('probe')
+
+        name = tmux_probe('display-message', '-p', '-t', '=probe:',
+                          '#{window_name}').stdout.strip()
+        assert name == 'widget-1'
+
+    def test_new_window_path_is_where_the_window_was_opened(
+            self, fake_hive, tmux_probe):
+        # The after-new-window hook runs as the pane's process starts, when
+        # tmux before 3.7 may not yet see it in its directory. The hook's
+        # path names the directory the window was opened in, wherever its
+        # process is by then; here the process has already moved on.
+        notes = (fake_hive / 'notes').resolve()
+        window_id = tmux_probe(
+            'new-session', '-d', '-P', '-F', '#{window_id}', '-s', 'probe',
+            '-c', str(fake_hive / 'widget-1'),
+            f'cd {shlex.quote(str(notes))} && exec sleep 60',
+        ).stdout.strip()
+        moved = _wait_until(
+            lambda: tmux_probe('display-message', '-p', '-t', window_id,
+                               '#{pane_current_path}').stdout.strip(),
+            lambda seen: bool(seen) and Path(seen).resolve() == notes)
+        assert Path(moved).resolve() == notes, 'the pane never left widget-1'
+
+        hook_path = tmux_probe('display-message', '-p', '-t', window_id,
+                               hive._TMUX_NEW_PANE_PATH).stdout.strip()
+
+        assert Path(hook_path).resolve() == (fake_hive / 'widget-1').resolve()
 
 
 @pytest.mark.skipif(shutil.which('tmux') is None, reason='tmux not installed')
 class TestStatusBarTmuxProbe:
-    def test_generated_config_parses(self, fake_hive, tmp_path):
-        socket = f'hive-config-{os.getpid()}-{time.time_ns()}'
+    def test_generated_config_parses(self, fake_hive, tmp_path, tmux_probe):
         probe_home = tmp_path / 'home'
         probe_tmux_dir = probe_home / '.tmux'
         probe_tmux_dir.mkdir(parents=True)
@@ -2564,27 +2694,16 @@ class TestStatusBarTmuxProbe:
         with patch.object(hive, '_TMUX_DIR', tmp_path / 'hive-tmux'):
             config = hive._write_tmux_config(
                 fake_hive, hive._SHELL_PALETTE[0])
-        try:
-            subprocess.run(
-                ['tmux', '-L', socket, 'new-session', '-d', '-s', 'probe'],
-                check=True, capture_output=True, text=True, env=probe_env)
-            sourced = subprocess.run(
-                ['tmux', '-L', socket, 'source-file', '-t', 'probe',
-                 str(config)],
-                capture_output=True, text=True, env=probe_env)
-            assert sourced.returncode == 0, sourced.stderr
-            hook = subprocess.run(
-                ['tmux', '-L', socket, 'show-hooks', '-t', 'probe',
-                 'after-select-window'],
-                check=True, capture_output=True, text=True, env=probe_env)
-            assert 'turn-refresh \\"#{session_name}\\" --if-idle' in hook.stdout
-        finally:
-            subprocess.run(['tmux', '-L', socket, 'kill-server'],
-                           capture_output=True)
+        tmux_probe('new-session', '-d', '-s', 'probe', env=probe_env)
+        sourced = tmux_probe('source-file', '-t', 'probe', str(config),
+                             check=False, env=probe_env)
+        assert sourced.returncode == 0, sourced.stderr
+        hook = tmux_probe('show-hooks', '-t', 'probe', 'after-select-window',
+                          env=probe_env)
+        assert 'turn-refresh \\"#{session_name}\\" --if-idle' in hook.stdout
 
     def test_new_window_hook_applies_compact_format(
-            self, fake_hive, tmp_path):
-        socket = f'hive-new-window-{os.getpid()}-{time.time_ns()}'
+            self, fake_hive, tmp_path, tmux_probe):
         probe_home = tmp_path / 'home'
         probe_tmux_dir = probe_home / '.tmux'
         probe_tmux_dir.mkdir(parents=True)
@@ -2600,88 +2719,48 @@ class TestStatusBarTmuxProbe:
         with patch.object(hive, '_TMUX_DIR', tmp_path / 'hive-tmux'):
             config = hive._write_tmux_config(
                 fake_hive, hive._SHELL_PALETTE[0])
-        try:
-            subprocess.run(
-                ['tmux', '-L', socket, 'new-session', '-d', '-s', 'probe'],
-                check=True, capture_output=True, text=True, env=probe_env)
-            subprocess.run(
-                ['tmux', '-L', socket, 'source-file', '-t', 'probe',
-                 str(config)],
-                check=True, capture_output=True, text=True, env=probe_env)
-            window_id = subprocess.run(
-                ['tmux', '-L', socket, 'new-window', '-P', '-F',
-                 '#{window_id}', '-t', 'probe', '-c',
-                 str(fake_hive / 'widget-1')],
-                check=True, capture_output=True, text=True,
-                env=probe_env).stdout.strip()
+        tmux_probe('new-session', '-d', '-s', 'probe', env=probe_env)
+        tmux_probe('source-file', '-t', 'probe', str(config), env=probe_env)
+        window_id = tmux_probe(
+            'new-window', '-P', '-F', '#{window_id}', '-t', 'probe',
+            '-c', str(fake_hive / 'widget-1'), env=probe_env).stdout.strip()
 
-            deadline = time.time() + 2
-            observed = None
-            while time.time() < deadline:
-                observed = subprocess.run(
-                    ['tmux', '-L', socket, 'show-window-options',
-                     '-t', window_id, '-v', 'window-status-format'],
-                    capture_output=True, text=True, env=probe_env)
-                if (observed.returncode == 0 and
-                        observed.stdout.rstrip('\n') ==
-                        hive._WINDOW_STATUS_FORMAT):
-                    break
-                time.sleep(0.02)
-            assert observed is not None
-            assert observed.returncode == 0, observed.stderr
-            assert observed.stdout.rstrip('\n') == hive._WINDOW_STATUS_FORMAT
-        finally:
-            subprocess.run(['tmux', '-L', socket, 'kill-server'],
-                           capture_output=True, env=probe_env)
+        # The after-new-window hook sets the format from `run-shell -b`,
+        # which starts `hive` cold: wait for it, not for a fixed time.
+        observed = _wait_until(
+            lambda: tmux_probe('show-window-options', '-t', window_id,
+                               '-v', 'window-status-format',
+                               check=False, env=probe_env),
+            lambda seen: (seen.returncode == 0 and seen.stdout.rstrip('\n')
+                          == hive._WINDOW_STATUS_FORMAT))
+        assert observed.returncode == 0, observed.stderr
+        assert observed.stdout.rstrip('\n') == hive._WINDOW_STATUS_FORMAT
 
-    def test_compact_formats_are_set_on_every_window(self):
-        socket = f'hive-status-{os.getpid()}-{time.time_ns()}'
-        try:
-            subprocess.run(
-                ['tmux', '-L', socket, 'new-session', '-d', '-s', 'probe',
-                 '-n', 'one'],
-                check=True, capture_output=True, text=True)
-            subprocess.run(
-                ['tmux', '-L', socket, 'new-window', '-d', '-t', 'probe',
-                 '-n', 'two'],
-                check=True, capture_output=True, text=True)
-            windows = subprocess.run(
-                ['tmux', '-L', socket, 'list-windows', '-t', 'probe',
-                 '-F', '#{window_id}'],
-                check=True, capture_output=True, text=True,
-            ).stdout.splitlines()
-            socket_path = subprocess.run(
-                ['tmux', '-L', socket, 'display-message', '-p', '-t', 'probe',
-                 '#{socket_path}'],
-                check=True, capture_output=True, text=True,
-            ).stdout.strip()
+    def test_compact_formats_are_set_on_every_window(self, tmux_probe):
+        tmux_probe('new-session', '-d', '-s', 'probe', '-n', 'one')
+        tmux_probe('new-window', '-d', '-t', 'probe', '-n', 'two')
+        windows = tmux_probe('list-windows', '-t', 'probe',
+                             '-F', '#{window_id}').stdout.splitlines()
+        socket_path = tmux_probe('display-message', '-p', '-t', 'probe',
+                                 '#{socket_path}').stdout.strip()
 
-            with patch.dict(os.environ, {'TMUX': f'{socket_path},0,0'}):
-                hive._set_tmux_window_status(windows[0], '')
-                hive._set_tmux_window_status(windows[1], '●')
+        with patch.dict(os.environ, {'TMUX': f'{socket_path},0,0'}):
+            hive._set_tmux_window_status(windows[0], '')
+            hive._set_tmux_window_status(windows[1], '●')
 
-            for window_id, suffix in zip(windows, ('', '●')):
-                inactive = subprocess.run(
-                    ['tmux', '-L', socket, 'show-window-options',
-                     '-t', window_id, '-v', 'window-status-format'],
-                    check=True, capture_output=True, text=True,
-                ).stdout.rstrip('\n')
-                current = subprocess.run(
-                    ['tmux', '-L', socket, 'show-window-options',
-                     '-t', window_id, '-v', 'window-status-current-format'],
-                    check=True, capture_output=True, text=True,
-                ).stdout.rstrip('\n')
-                stored_suffix = subprocess.run(
-                    ['tmux', '-L', socket, 'show-window-options',
-                     '-t', window_id, '-v', '@hive_run_suffix'],
-                    check=True, capture_output=True, text=True,
-                ).stdout.rstrip('\n')
-                assert inactive == hive._WINDOW_STATUS_FORMAT
-                assert current == hive._WINDOW_STATUS_CURRENT_FORMAT
-                assert stored_suffix == suffix
-        finally:
-            subprocess.run(['tmux', '-L', socket, 'kill-server'],
-                           capture_output=True)
+        for window_id, suffix in zip(windows, ('', '●')):
+            inactive = tmux_probe(
+                'show-window-options', '-t', window_id,
+                '-v', 'window-status-format').stdout.rstrip('\n')
+            current = tmux_probe(
+                'show-window-options', '-t', window_id,
+                '-v', 'window-status-current-format').stdout.rstrip('\n')
+            stored_suffix = tmux_probe(
+                'show-window-options', '-t', window_id,
+                '-v', '@hive_run_suffix').stdout.rstrip('\n')
+            assert inactive == hive._WINDOW_STATUS_FORMAT
+            assert current == hive._WINDOW_STATUS_CURRENT_FORMAT
+            assert stored_suffix == suffix
 
 
 @pytest.mark.skipif(shutil.which('tmux') is None, reason='tmux not installed')
@@ -2689,33 +2768,26 @@ class TestPaneEnvironmentProbe:
     """End-to-end probe: the `-e` args we generate actually reach the pane's
     process environment (ADR-0063 review finding P1)."""
 
-    def test_env_args_reach_pane_process_env(self, tmp_path):
+    def test_env_args_reach_pane_process_env(self, tmp_path, tmux_probe):
         ws = tmp_path / 'infra' / 'widget-7'
         ws.mkdir(parents=True)
         env_args = hive._tmux_env_args(
             ws.parent, 'infra', hive._SHELL_PALETTE[0], '7')
-        socket = f'hive-tmux-probe-{os.getpid()}'
-        try:
-            subprocess.run(
-                ['tmux', '-L', socket, 'new-session', '-d', '-s', 'probe',
-                 '-c', str(ws), *env_args],
-                check=True, capture_output=True, text=True,
-            )
-            pid = subprocess.run(
-                ['tmux', '-L', socket, 'display-message', '-p', '-t', 'probe',
-                 '#{pane_pid}'],
-                capture_output=True, text=True, check=True,
-            ).stdout.strip()
-            pane_env = subprocess.run(
-                ['ps', 'eww', '-p', pid],
-                capture_output=True, text=True,
-            ).stdout
-            assert 'HIVE_NUMBER=7' in pane_env
-            assert 'HIVE_NAME=infra' in pane_env
-            assert f'HIVE_ROOT={ws.parent.resolve()}' in pane_env
-        finally:
-            subprocess.run(['tmux', '-L', socket, 'kill-server'],
-                           capture_output=True)
+        tmux_probe('new-session', '-d', '-s', 'probe', '-c', str(ws),
+                   *env_args)
+        pid = tmux_probe('display-message', '-p', '-t', 'probe',
+                         '#{pane_pid}').stdout.strip()
+
+        # tmux knows the pid once it forks; until the pane's shell is
+        # exec'd, ps shows that process with the tmux server's environment.
+        pane_env = _wait_until(
+            lambda: subprocess.run(['ps', 'eww', '-p', pid],
+                                   capture_output=True, text=True,
+                                   timeout=_PROBE_DEADLINE).stdout,
+            lambda seen: f'HIVE_ROOT={ws.parent.resolve()}' in seen)
+        assert 'HIVE_NUMBER=7' in pane_env
+        assert 'HIVE_NAME=infra' in pane_env
+        assert f'HIVE_ROOT={ws.parent.resolve()}' in pane_env
 
 
 # --- run-dsl status integration ----------------------------------------------
