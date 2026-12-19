@@ -3877,34 +3877,13 @@ _TMUX_PANE_PATH = '#{?pane_current_path,#{pane_current_path},#{pane_start_path}}
 _TMUX_NEW_PANE_PATH = '#{?pane_start_path,#{pane_start_path},#{pane_current_path}}'
 
 
-def _tmux_shell_word(var: str) -> str:
-    """A tmux format that hands format variable `var` to the shell as one word.
-
-    The generated hooks and bindings run hive through the shell, once tmux
-    has expanded their formats. In `"#{var}"` the shell would still act on
-    a `$`, backquote or `"` in the value: a directory named `$(…)` would
-    run it, and a session id like `$3` would turn into the shell's third
-    argument. tmux's `q:` escapes every character the shell acts on, so
-    the value arrives as it is. `q:` makes no word of an empty value, which
-    would shift the arguments after it, so an empty value is passed as `""`.
-    Inside a tmux "…" string, escape the `"` (see _tmux_quoted).
-    """
-    return '#{?#{==:#{' + var + '},},"",#{q:' + var + '}}'
-
-
-def _tmux_quoted(text: str) -> str:
-    """`text` as the inside of a tmux "…" string, for a config file."""
-    return text.replace('\\', '\\\\').replace('"', '\\"')
-
-
-# The session, as the generated hooks and bindings hand it to hive: its id,
-# which hive targets it by (see _tmux_sessions).
-_TMUX_SESSION_ARG = _tmux_shell_word('session_id')
-# _TMUX_NEW_PANE_PATH, as one shell word.
-_TMUX_NEW_PANE_PATH_ARG = ('#{?pane_start_path,'
-                           + _tmux_shell_word('pane_start_path') + ','
-                           + _tmux_shell_word('pane_current_path') + '}')
-
+# How the generated hooks and bindings hand hive a session: by its id, which
+# hive targets it by (see _tmux_sessions). An id is `$` and digits. The shell
+# would expand `$3`, quoted with `"` or not, so tmux's `q:` escapes it to
+# `\$3`; every tmux that has `q:` (2.9 on) escapes a `$`. That is the only
+# escaping on those command lines: they carry nothing but ids and numbers
+# (see _tmux_value).
+_TMUX_SESSION_ARG = '#{q:session_id}'
 
 # Per-hive color palette, assigned by position in the apiary config.
 # `rgb`/`c256` drive the `--list` output and the HIVE_COLOR_* env vars; the
@@ -4112,6 +4091,27 @@ def _tmux_session(target: str | None = None) -> tuple[str, str] | None:
     return (sid, name) if sid.startswith('$') else None
 
 
+def _tmux_value(target: str, fmt: str) -> str | None:
+    """Expand tmux format `fmt` for `target`, an id; None if tmux cannot.
+
+    The generated hooks and bindings hand hive only ids (see
+    _generate_tmux_config), so hive reads a pane's directory or a session's
+    name here, never through a shell. `-u` stops tmux from turning a
+    newline, tab or non-ASCII character into `_`, which it does for a
+    client it takes for non-UTF-8: the value comes back as tmux has it.
+    Only the newline tmux ends its output with is dropped.
+    """
+    try:
+        r = subprocess.run(
+            ['tmux', '-u', 'display-message', '-p', '-t', target, fmt],
+            capture_output=True)
+    except FileNotFoundError:
+        return None
+    if r.returncode != 0:
+        return None
+    return os.fsdecode(r.stdout.removesuffix(b'\n'))
+
+
 def _windows_in_session(session: str) -> list[str]:
     """Return the pane paths of every window in session `session` (its id).
 
@@ -4188,19 +4188,16 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
     """
     name = _short_name(hive)
     hive_root = str(hive.resolve())
-    # Every tmux value on a command line the shell runs goes in as one
-    # shell word (see _tmux_shell_word). The hooks and status-right sit
-    # inside a tmux "…" string, so theirs go through _tmux_quoted as well.
-    pane_path = _tmux_shell_word('pane_current_path')
-    window = _tmux_shell_word('window_id')
+    # The hooks, the bindings and status-right's `#()` run their command
+    # lines through the shell once tmux expands them. They pass hive only
+    # ids tmux makes and numbers; hive reads a path or a name itself (see
+    # _tmux_value). Before tmux 3.8 `q:` leaves a newline, tab, `{` or `}`
+    # unescaped, so a directory name on one of these lines could run
+    # commands there.
     session = _TMUX_SESSION_ARG
-    popup = ('hive tmux popup --client ' + _tmux_shell_word('client_name')
-             + ' --pane ' + _tmux_shell_word('pane_id') + ' --cwd '
-             + pane_path)
-    status_context = 'hive tmux status-context ' + ' '.join(
-        _tmux_shell_word(var) for var in (
-            'pane_current_path', 'client_width', 'session_name',
-            'session_windows'))
+    # `--client=`: the client name, a tty path or `client-<pid>`, is empty
+    # only with no client, and must not leave `--client` without a value.
+    popup = 'hive tmux popup --client=#{client_name} --pane=#{pane_id}'
     lines = [
         f'# Generated tmux config for hive: {name}',
         f'# Color theme: {color["name"]}',
@@ -4226,7 +4223,7 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         'set status-right-length 60',
         'set status-right "'
         '#{?@hive_turn_pair_line, #{@hive_turn_pair_line},}'
-        ' #(' + _tmux_quoted(status_context) + ')'
+        f' #(hive tmux status-context {session} #{{client_width}})'
         '%H:%M PT "',
         '',
         '# Window naming',
@@ -4236,15 +4233,13 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         '# Window label and user-paced turn update hooks (session-scoped)',
         '# A new window is labeled from the directory it was opened in: its',
         '# process may not have reached that directory when the hook runs.',
-        'set-hook after-new-window   "' + _tmux_quoted(
-            'run-shell -b \'hive tmux label-window '
-            f'{_TMUX_NEW_PANE_PATH_ARG} {window}\'') + '"',
-        'set-hook after-select-window "' + _tmux_quoted(
-            f'run-shell -b \'hive tmux label-window {pane_path} {window};'
-            f' hive tmux turn-refresh {session} --if-idle >/dev/null\'') + '"',
-        'set-hook after-select-pane   "' + _tmux_quoted(
-            f'run-shell -b \'hive tmux label-window {pane_path} {window}\'')
-        + '"',
+        'set-hook after-new-window   "run-shell -b '
+        '\'hive tmux label-window --new #{window_id}\'"',
+        'set-hook after-select-window "run-shell -b '
+        '\'hive tmux label-window #{window_id};'
+        f' hive tmux turn-refresh {session} --if-idle >/dev/null\'"',
+        'set-hook after-select-pane   "run-shell -b '
+        '\'hive tmux label-window #{window_id}\'"',
         '',
         '# Keybindings — tmux keybindings are global (not session-scoped), so',
         '# every hive-specific binding guards on $HIVE_ROOT and falls back to',
@@ -4428,6 +4423,22 @@ def _branch_field_width(client_width: str, session_name: str,
         if available >= field_width:
             return field_width
     return 0
+
+
+def _tmux_session_status_context(session: str,
+                                 client_width: str = '') -> None:
+    """status-context for session `session`, an id, as status-right runs it.
+
+    status-right passes only the id and the client's width (see
+    _generate_tmux_config); the rest is read from tmux. `client_width` is
+    empty when no client asks.
+    """
+    name = _tmux_value(session, '#{session_name}')
+    rest = _tmux_value(session, '#{session_windows}\t#{pane_current_path}')
+    if name is None or rest is None:
+        return
+    window_count, _, pane_path = rest.partition('\t')
+    _tmux_status_context(pane_path, client_width, name, window_count)
 
 
 def _tmux_status_context(pane_path: str, client_width: str,
@@ -6157,7 +6168,13 @@ def cmd_tmux(args: argparse.Namespace) -> None:
 
     # Hidden helper actions, invoked by the generated tmux config.
     if action == 'label-window':
-        _tmux_label_window(args.pane_path, args.window_id)
+        pane_path = args.pane_path
+        if pane_path is None:
+            # The hooks pass only the window's id (a config written before
+            # #73 passes the directory first): read its pane's directory.
+            fmt = _TMUX_NEW_PANE_PATH if args.new else _TMUX_PANE_PATH
+            pane_path = _tmux_value(args.window_id, fmt) or ''
+        _tmux_label_window(pane_path, args.window_id)
         return
     if action == 'refresh-labels':
         if not _tmux_refresh_labels(args.session):
@@ -6179,8 +6196,12 @@ def cmd_tmux(args: argparse.Namespace) -> None:
             sys.exit(1)
         return
     if action == 'status-context':
-        _tmux_status_context(args.pane_path, args.client_width,
-                             args.session_name, args.window_count)
+        if len(args.values) == 4:
+            # A config written before #73: PANE_PATH CLIENT_WIDTH
+            # SESSION_NAME WINDOW_COUNT.
+            _tmux_status_context(*args.values)
+        elif len(args.values) <= 2:
+            _tmux_session_status_context(*args.values)
         return
     if action == 'git-sync':
         _tmux_git_sync(args.pane_path)
@@ -6739,6 +6760,10 @@ def _tmux_popup(cwd: str | None, command: list[str],
             capture_output=True)
         return
 
+    if cwd is None and pane:
+        # The bindings pass only the pane's id (see _generate_tmux_config).
+        cwd = _tmux_value(pane, _TMUX_PANE_PATH) or None
+
     import tempfile
     fd, tmpname = tempfile.mkstemp(prefix='hive-tmux-popup.')
     os.close(fd)
@@ -6976,8 +7001,13 @@ def main():
     tmux_sub = tmux_parser.add_subparsers(dest='tmux_action')
     # Hidden helper actions, invoked by the generated tmux config.
     tmux_label = tmux_sub.add_parser('label-window')
-    tmux_label.add_argument('pane_path')
+    # The hooks pass only WINDOW_ID; a config written before #73 passes the
+    # pane's directory first.
+    tmux_label.add_argument('pane_path', nargs='?')
     tmux_label.add_argument('window_id')
+    tmux_label.add_argument(
+        '--new', action='store_true',
+        help='Label from the directory the pane was opened in')
     tmux_refresh = tmux_sub.add_parser('refresh-labels')
     tmux_refresh.add_argument('session')
     tmux_turn = tmux_sub.add_parser('turn-refresh')
@@ -6990,10 +7020,9 @@ def main():
     tmux_role.add_argument(
         'role', choices=('implementer', 'reviewer', 'clear'))
     tmux_context = tmux_sub.add_parser('status-context')
-    tmux_context.add_argument('pane_path')
-    tmux_context.add_argument('client_width')
-    tmux_context.add_argument('session_name')
-    tmux_context.add_argument('window_count')
+    # SESSION_ID [CLIENT_WIDTH]; a config written before #73 passes
+    # PANE_PATH CLIENT_WIDTH SESSION_NAME WINDOW_COUNT.
+    tmux_context.add_argument('values', nargs='+')
     tmux_gitsync = tmux_sub.add_parser('git-sync')
     tmux_gitsync.add_argument('pane_path')
     tmux_popup = tmux_sub.add_parser('popup')
