@@ -952,13 +952,16 @@ def _is_diverged(repo_path: Path, upstream: str) -> bool:
 
 
 def _branch_absent_on_remote(repo_path: Path, remote: str, branch: str) -> bool:
-    """True only when the remote answered and holds no refs/heads/<branch>.
+    """True when the remote's ref listing has no refs/heads/<branch>.
 
     Asked after a fetch of <branch> has failed, to tell a branch that is
     gone from the remote (deleted when its PR merged, or never pushed) from
     a fetch that failed for any other reason. `ls-remote --exit-code` exits
-    2 when it talked to the remote and no ref matched; any other failure
-    (unreachable remote, auth, timeout) observed nothing and is not evidence.
+    2 only when it got a ref listing and no ref matched. An unreachable
+    remote, a refused login or a timeout exits otherwise, observed nothing,
+    and is not evidence. One limit: an HTTP server that answers 200 with
+    an empty listing also yields 2. The failed fetch said the ref was
+    missing too, so the skip reports nothing the error did not.
     """
     r = _git(['ls-remote', '--exit-code', remote, f'refs/heads/{branch}'],
              cwd=repo_path, timeout=30)
@@ -1044,9 +1047,12 @@ def execute_sync(status: RepoStatus, remote_cache: RemoteCache | None = None,
         # A branch the remote no longer holds (deleted when its PR merged,
         # or never pushed) is a state to report, not a failure. The remote
         # must say so itself: any other failed fetch observed nothing, and
-        # its error is reported unchanged.
-        if _branch_absent_on_remote(status.path, status.remote_profile.name,
-                                    status.branch):
+        # its error is reported unchanged. A fetch that timed out (-1) is
+        # not asked again, so a hung remote costs one timeout, not two; nor
+        # is one without a branch name to ask about.
+        if (f.returncode != -1 and status.branch != '(unknown)'
+                and _branch_absent_on_remote(
+                    status.path, status.remote_profile.name, status.branch)):
             status.action = SyncAction.SKIP_NO_BRANCH_ON_REMOTE
             return status
         status.action = SyncAction.ERROR

@@ -3171,6 +3171,67 @@ class TestPullBranchNotOnRemote:
         mock_git.assert_not_called()
 
 
+    @pytest.mark.parametrize('rc,stderr', [(-1, 'timeout'), (-1, 'gone')])
+    def test_a_fetch_that_never_finished_is_not_asked_again(
+            self, tmp_path, rc, stderr):
+        """A hung remote costs one timeout, not a second one for ls-remote."""
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+
+        def fake_git(args, cwd=None, timeout=None):
+            if args[0] == 'fetch':
+                return subprocess.CompletedProcess([], rc, stdout='', stderr=stderr)
+            return subprocess.CompletedProcess([], 2, stdout='', stderr='')
+
+        with patch.object(hive, '_git_out', side_effect=self._git_out()):
+            with patch.object(hive, '_git', side_effect=fake_git) as mock_git:
+                result = self._pull(repo)
+        assert result.pull_failed is True
+        assert result.error_lines == [stderr]
+        assert [c.args[0][0] for c in mock_git.call_args_list] == ['fetch']
+
+    def test_no_branch_name_is_not_asked_about(self, tmp_path):
+        """`(unknown)` is a placeholder, not a branch the remote could hold."""
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        absent = subprocess.CompletedProcess([], 2, stdout='', stderr='')
+        with patch.object(hive, '_git_out',
+                          side_effect=self._git_out(branch=None)):
+            with patch.object(hive, '_git',
+                              side_effect=self._failed_fetch_git(absent)) as mock_git:
+                result = self._pull(repo)
+        assert result.branch == '(unknown)'
+        assert result.pull_failed is True
+        assert 'ls-remote' not in [c.args[0][0] for c in mock_git.call_args_list]
+
+    @pytest.mark.parametrize('guard,expected', [
+        ('hold', hive.SyncAction.SKIP_HELD),
+        ('in_progress', hive.SyncAction.SKIP_IN_PROGRESS),
+        ('dirty', hive.SyncAction.SKIP_DIRTY),
+    ])
+    def test_earlier_guards_win_over_detached(self, tmp_path, guard, expected):
+        """A rebase stopped mid-way detaches HEAD: it must still read as a
+        rebase in progress, and a hold or a dirty tree as themselves."""
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        git_out = self._git_out(branch='HEAD')
+
+        def fake_git_out(args, cwd=None):
+            if guard == 'dirty' and args == ['status', '--porcelain']:
+                return ' M f.py'
+            return git_out(args, cwd=cwd)
+
+        with patch.object(hive, '_hold_reason',
+                          return_value='claimed' if guard == 'hold' else None):
+            with patch.object(hive, '_operation_in_progress',
+                              return_value='rebase' if guard == 'in_progress' else None):
+                with patch.object(hive, '_git_out', side_effect=fake_git_out):
+                    with patch.object(hive, '_git') as mock_git:
+                        result = self._pull(repo)
+        assert result.action == expected
+        mock_git.assert_not_called()
+
+
 class TestPullBranchNotOnRemoteRendering:
     @staticmethod
     def _status(action, branch='feature'):
@@ -3268,8 +3329,8 @@ class TestPullBranchNotOnRemoteRealGit:
                 == _git_run('rev-parse', 'HEAD', cwd=other))
 
     def test_detached_head_stays_put_when_the_remote_moves(self, remote_and_clone, tmp_path):
-        """The revendor incident: a detached clone was fast-forwarded onto
-        the remote's default branch by `fetch origin HEAD`."""
+        """A pinned clone on a detached HEAD was fast-forwarded onto the
+        remote's default branch by `fetch origin HEAD`."""
         remote, clone = remote_and_clone
         _git_run('switch', '-q', '--detach', 'main', cwd=clone)
         pinned = _git_run('rev-parse', 'HEAD', cwd=clone)
