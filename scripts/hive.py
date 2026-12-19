@@ -6429,7 +6429,8 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
 
     Every session is checked and killed by its id, and named only in the
     output (see _tmux_sessions): so a session called `$work`, or renamed
-    while the question is open, is still handled.
+    while the question is open, is still handled. Each is checked again
+    just before its kill, since ids start over on a new tmux server.
     """
     name = _short_name(hive)
     root = hive.resolve()
@@ -6530,10 +6531,24 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
     # group that is tmux's best guess, not necessarily the session typed
     # into, which is harmless: the hive's sessions share their windows, so
     # this process lives until the last of them is gone, in any order.
+    def still_ours(sid: str) -> bool:
+        # tmux numbers ids from $0 on every new server, so if the server
+        # restarted while the question was open, a listed id can now name
+        # another hive's session. Check again just before each kill.
+        if _tmux_session_hive_root(sid) == ('set', root):
+            return True
+        print(f'{CROSS()} Not killing {sid} (was {names[sid]}): it is no '
+              f'longer a session of hive {name}. Did the tmux server '
+              f'restart?', file=sys.stderr)
+        return False
+
     current = _current_session('#{session_id}')
     others = [s for s in targets if s != current]
     failed = False
     for sid in others:
+        if not still_ours(sid):
+            failed = True
+            continue
         k = subprocess.run(['tmux', 'kill-session', '-t', sid],
                            capture_output=True, text=True)
         if k.returncode != 0:
@@ -6542,6 +6557,8 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
             failed = True
     ok = not failed and not unreadable
     if current in targets:
+        if not still_ours(current):
+            return False
         print(f'Killing {names[current]} last: this command runs in its '
               f'windows.', flush=True)
         # Usually the kill ends this process before anything below runs.

@@ -2356,6 +2356,36 @@ class TestTmuxKill:
         assert ok and fake.kills == ['$work']
         assert set(fake.sessions) == {'notes'}
 
+    @pytest.mark.parametrize('inside', [False, True])
+    def test_server_restarted_at_the_question_kills_nothing_else(
+            self, hives, capsys, inside):
+        # tmux numbers session ids from $0 on each new server. Here the
+        # server exits while the question is open and a new one starts
+        # another hive's sessions, which get the ids listed before it. Run
+        # from inside, this command's own session is one of them too.
+        home, other = str(hives['home']), str(hives['other-home'])
+        fake = FakeTmux({'home-0': (home, {'@1'}, False),
+                         'home-1': (home, {'@1'}, inside)})
+
+        def restart_then_confirm(_):
+            fake.sessions = FakeTmux({
+                'other-0': (other, {'@1'}, False),
+                'other-1': (other, {'@1'}, inside)}).sessions
+            fake.current = 'other-1' if inside else None
+            return 'y'
+
+        ok, _ = self._kill(fake, hives['home'], yes=False, tty=True,
+                           current='home-1' if inside else None,
+                           answer=restart_then_confirm)
+        assert not ok
+        assert fake.kills == []
+        assert set(fake.sessions) == {'other-0', 'other-1'}
+        captured = capsys.readouterr()
+        assert ('Not killing $0 (was home-0): it is no longer a session of '
+                'hive home.') in captured.err
+        assert 'Not killing $1 (was home-1)' in captured.err
+        assert 'Killed every session' not in captured.out
+
     def test_killing_home_dc_leaves_home_running(self, hives):
         home, dc = str(hives['home']), str(hives['home-dc'])
         fake = FakeTmux({
