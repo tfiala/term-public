@@ -1817,8 +1817,9 @@ def _remote_host_owner(remote: str) -> tuple[str, str, bool]:
 def _remote_forge_host(remote: str) -> tuple[str, str, str | None]:
     """Return (real hostname, owner, error) for a remote.
 
-    An SSH host goes through `ssh -G` unless it is a GitHub host already;
-    error says why an SSH host could not be resolved.
+    An SSH host goes through `ssh -G` unless it is a GitHub host already.
+    When ssh cannot resolve it, the hostname is the literal host and error
+    says why: a Forgejo host still gets `fj`, as it does without ssh.
     """
     host, owner, over_ssh = _remote_host_owner(remote)
     if not host or not over_ssh or host in _GITHUB_HOSTS:
@@ -1836,13 +1837,10 @@ def _pr_cli_for_remote(remote: str) -> tuple[str, str]:
     """Choose (dialect, program) for one remote's PR lookups.
 
     A GitHub remote gets the gh dialect and its owner's program; any other
-    remote gets `fj`. Raises _PrCliError for a remote without a host, an SSH
-    host that could not be resolved, or a GitHub owner whose program cannot
-    be chosen.
+    remote gets `fj`. Raises _PrCliError for a remote without a host, or a
+    GitHub owner whose program cannot be chosen.
     """
-    hostname, owner, error = _remote_forge_host(remote)
-    if error is not None:
-        raise _PrCliError(error)
+    hostname, owner, _error = _remote_forge_host(remote)
     if not hostname:
         raise _PrCliError('cannot tell the forge from the origin remote')
     if hostname not in _GITHUB_HOSTS:

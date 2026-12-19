@@ -366,22 +366,23 @@ class TestGithubRemotes:
 
     def test_a_failed_resolution_is_remembered_too(self, env):
         for _ in range(3):
-            with pytest.raises(hive._PrCliError) as raised:
-                hive._pr_cli_for_remote('git@broken-host:someorg/widget')
-        assert str(raised.value) == (
-            'could not resolve SSH host broken-host: '
-            'ssh: broken config line 3')
+            assert hive._ssh_hostname('broken-host') == (
+                'broken-host', 'could not resolve SSH host broken-host: '
+                'ssh: broken config line 3')
+            assert hive._pr_cli_for_remote(
+                'git@broken-host:acme/widget') == ('fj', 'fj')
         assert env.programs() == ['ssh']
 
-    def test_ssh_timeout_says_the_host_could_not_be_resolved(self, env,
-                                                             monkeypatch):
+    def test_ssh_timeout_falls_back_to_the_literal_host(self, env,
+                                                        monkeypatch):
+        """A slow ssh config never costs a Forgejo lookup, as on main."""
         monkeypatch.setattr(hive, '_SSH_RESOLVE_TIMEOUT', 0.2)
         monkeypatch.setenv('FAKE_SSH_SLEEP', '5')
         for _ in range(2):
-            with pytest.raises(hive._PrCliError) as raised:
-                hive._pr_cli_for_remote('git@github-someorg:someorg/widget')
-        assert str(raised.value) == (
-            'could not resolve SSH host github-someorg: '
+            assert hive._pr_cli_for_remote(
+                'ssh://git@forgejo.example/acme/widget') == ('fj', 'fj')
+        assert hive._ssh_hostname('forgejo.example') == (
+            'forgejo.example', 'could not resolve SSH host forgejo.example: '
             'ssh -G timed out after 0.2s')
         assert env.programs() == ['ssh']
 
@@ -497,16 +498,15 @@ class TestLookupsRunTheChosenProgram:
             'error': 'gh-org config: fatal: unable to access /cfg: denied'}
         assert env.calls() == []
 
-    def test_pr_check_unresolved_alias_fails_without_running_fj(
+    def test_pr_check_unresolved_ssh_host_still_runs_fj(
             self, env, monkeypatch):
         monkeypatch.setattr(hive, '_SSH_RESOLVE_TIMEOUT', 0.2)
         monkeypatch.setenv('FAKE_SSH_SLEEP', '5')
-        repo = env.repo('git@github-someorg:someorg/widget.git')
-        assert hive._get_pr_info(repo, 'feat/thing') == {
-            'state': 'error',
-            'error': 'could not resolve SSH host github-someorg: '
-                     'ssh -G timed out after 0.2s'}
-        assert env.programs() == ['ssh']
+        monkeypatch.setenv('FAKE_STDOUT_FJ', json.dumps([
+            {'number': 3, 'title': 'fix', 'state': 'closed', 'merged': True}]))
+        repo = env.repo('ssh://git@forgejo.example/acme/widget.git')
+        assert hive._get_pr_info(repo, 'feat/thing')['state'] == 'merged'
+        assert env.programs() == ['ssh', 'fj']
 
     def test_pr_check_unparsable_origin_is_a_failed_lookup(self, env):
         repo = env.repo('ssh://git@[host/someorg/widget')

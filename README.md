@@ -585,9 +585,8 @@ program for a GitHub one. A remote is on GitHub when its host is `github.com`
 (or `ssh.github.com`), or an SSH host alias that `ssh -G` resolves to one of
 them. `ssh -G` connects nowhere, but it evaluates your ssh config, `Match exec`
 commands included, as `gh` itself does for an alias remote. hive runs it once
-per SSH host per run, with a one-second limit. A host it cannot resolve fails
-that repo's lookups with the reason, for example `could not resolve SSH host
-<host>: ssh -G timed out after 1s`.
+per SSH host per run, with a one-second limit. A host it cannot resolve in
+time counts as itself, so a Forgejo host still uses `fj`.
 
 Some GitHub owners' repos are visible only to another account, for example
 through a wrapper that runs `gh` with its own config. Name that program per
