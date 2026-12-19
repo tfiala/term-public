@@ -581,8 +581,13 @@ numeric suffix order (`wg-2` before `wg-10`).
 
 `hive pr-check`, the tmux window labels and the turn indicator look up PRs
 through the forge's CLI: `fj` for a Forgejo remote, `gh` or a gh-compatible
-program for a GitHub one. A remote is on GitHub when its host is `github.com`,
-or an SSH host alias that `ssh -G` resolves to `github.com`.
+program for a GitHub one. A remote is on GitHub when its host is `github.com`
+(or `ssh.github.com`), or an SSH host alias that `ssh -G` resolves to one of
+them. `ssh -G` connects nowhere, but it evaluates your ssh config, `Match exec`
+commands included, as `gh` itself does for an alias remote. hive runs it once
+per SSH host per run, with a one-second limit. A host it cannot resolve fails
+that repo's lookups with the reason, for example `could not resolve SSH host
+<host>: ssh -G timed out after 1s`.
 
 Some GitHub owners' repos are visible only to another account, for example
 through a wrapper that runs `gh` with its own config. Name that program per
@@ -594,14 +599,25 @@ git config --global gh-org.someorg.command ghsomeorg
 
 The owner comes from the remote's path and matches without regard to case.
 The program runs in place of `gh` with the same arguments, without a shell or
-word splitting. An owner without an entry uses plain `gh`. hive reads only the
-`command` entries of the global config, once per run, and the last entry for an
-owner wins. A missing or unreadable global config counts as no entries. A
-malformed one fails every GitHub lookup with git's own error text instead of
-falling back to plain `gh`, which may be the wrong account.
+word splitting. An owner without an entry uses plain `gh`. hive reads the same
+entries the same way as the other local tools that share this setting:
+
+- Only the `command` entries of the global config count, `include`d files
+  included, read once per run. An `includeIf` is judged against the directory
+  hive runs from.
+- The last entry for an owner wins. Values are trimmed, and an empty, blank or
+  valueless entry is skipped, so an earlier entry, or plain `gh`, applies.
+- A missing or unreadable global config counts as no entries. A malformed one
+  fails every GitHub lookup with git's own error text instead of falling back
+  to plain `gh`, which may be the wrong account.
 
 `hive pr-check` shows a failed lookup as `✗ <branch> (PR lookup failed:
-<reason>)`, never as "no PR", and `--clean` leaves that branch alone.
+<reason>)`, never as "no PR", and `--clean` leaves that branch alone. On
+GitHub, `--head <branch>` also lists PRs from forks' branches of the same name,
+so pr-check counts only this repository's PRs. A closed or merged one marks the
+branch for `--clean` only when its head commit is the local branch tip;
+otherwise it shows as `? <branch> (#N merged at another commit)` and the branch
+stays.
 
 ## Moving and cleaning up hives
 

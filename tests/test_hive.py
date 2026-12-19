@@ -710,8 +710,11 @@ class TestClassifyPr:
     def test_closed_not_merged(self):
         assert hive._classify_pr({'state': 'closed', 'merged': False}) == 'closed'
 
-    def test_missing_state_defaults_closed(self):
-        assert hive._classify_pr({}) == 'closed'
+    @pytest.mark.parametrize('pr', [
+        {}, {'state': None}, {'state': 'draft'}, {'state': 'MERGEABLE'}])
+    def test_missing_or_unrecognized_state_is_unknown_not_closed(self, pr):
+        """--clean acts on closed, so a state it can't read is never closed."""
+        assert hive._classify_pr(pr) == 'unknown'
 
     @pytest.mark.parametrize(('state', 'expected'), [
         ('OPEN', 'open'), ('MERGED', 'merged'), ('CLOSED', 'closed')])
@@ -835,6 +838,17 @@ class TestGetPrInfo:
             result = hive._get_pr_info(Path('/repo'), 'branch')
         assert result['state'] == 'error'
         assert result['error'].startswith('fj returned')
+
+    @pytest.mark.parametrize('pr', [
+        {'number': 4, 'title': 'no state'},
+        {'number': 4, 'title': 'odd', 'state': 'draft'}])
+    def test_unknown_state_is_a_failed_lookup(self, pr):
+        pr_json = json.dumps([pr])
+        with patch('hive.subprocess.run',
+                   return_value=self._fj_result(pr_json)):
+            result = hive._get_pr_info(Path('/repo'), 'branch')
+        assert result['state'] == 'error'
+        assert result['error'].startswith('fj returned PR #4 in an unknown')
 
     def test_long_failure_text_is_bounded(self):
         failed = self._fj_result('', rc=1, stderr='x' * 1000)
@@ -1236,6 +1250,48 @@ class TestPrCheckSingleHive:
                         hive._pr_check_single_hive(fake_hive, clean=True)
         mock_clean.assert_not_called()
         out = capsys.readouterr().out
+        assert 'Nothing to clean' in out
+
+    def test_a_crashed_lookup_is_a_failed_lookup(self, fake_hive, capsys):
+        """An exception in one repo's lookup never reads as "no PR"."""
+        def git_out_side_effect(args, cwd=None):
+            if args == ['rev-parse', '--abbrev-ref', 'HEAD']:
+                if cwd and cwd.name == 'repo-1':
+                    return 'feat/odd'
+                return 'main'
+            return ''
+
+        with patch.object(hive, '_default_branch', return_value='main'):
+            with patch.object(hive, '_git_out', side_effect=git_out_side_effect):
+                with patch.object(hive, '_get_pr_info',
+                                  side_effect=ValueError('Invalid IPv6 URL')):
+                    with patch.object(hive, '_clean_pr_branch') as mock_clean:
+                        hive._pr_check_single_hive(fake_hive, clean=True)
+        mock_clean.assert_not_called()
+        out = capsys.readouterr().out
+        assert ('feat/odd (PR lookup failed: ValueError: Invalid IPv6 URL)'
+                in out)
+        assert 'no PR' not in out
+
+    def test_pr_at_another_commit_is_shown_and_never_cleaned(
+            self, fake_hive, capsys):
+        def git_out_side_effect(args, cwd=None):
+            if args == ['rev-parse', '--abbrev-ref', 'HEAD']:
+                if cwd and cwd.name == 'repo-1':
+                    return 'feat/reused'
+                return 'main'
+            return ''
+
+        pr_info = {'number': 12, 'title': 'old', 'state': 'not-at-tip',
+                   'pr_state': 'merged'}
+        with patch.object(hive, '_default_branch', return_value='main'):
+            with patch.object(hive, '_git_out', side_effect=git_out_side_effect):
+                with patch.object(hive, '_get_pr_info', return_value=pr_info):
+                    with patch.object(hive, '_clean_pr_branch') as mock_clean:
+                        hive._pr_check_single_hive(fake_hive, clean=True)
+        mock_clean.assert_not_called()
+        out = capsys.readouterr().out
+        assert 'feat/reused (#12 merged at another commit)' in out
         assert 'Nothing to clean' in out
 
     def test_failed_lookup_shows_its_reason_and_is_never_cleaned(

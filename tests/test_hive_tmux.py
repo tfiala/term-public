@@ -690,7 +690,7 @@ class TestTurnProcessIdentity:
 
 def _ssh_alias_stub(host):
     """Stand-in for `ssh -G`: one alias for github.com, other hosts as is."""
-    return 'github.com' if host == 'github-someorg' else host
+    return ('github.com' if host == 'github-someorg' else host), None
 
 
 class TestTurnRoles:
