@@ -2606,7 +2606,7 @@ def _apiary_move(args: argparse.Namespace) -> None:
             _account_error(f'Already exists: {shown_new}')
         if not new.parent.is_dir():
             _account_error(f'Not a directory: {_display_path(new.parent)}')
-        sessions = (_sessions_of_hive(old, _tmux_sessions())
+        sessions = ([s for _, s in _sessions_of_hive(old, _tmux_sessions())]
                     if _tmux_available() else [])
         if sessions:
             _account_error(f'{shown_old} has tmux sessions open: '
@@ -3995,19 +3995,27 @@ def _tmux_available() -> bool:
     return shutil.which('tmux') is not None
 
 
-def _tmux_sessions() -> list[str]:
-    """Return the names of all current tmux sessions."""
+def _tmux_sessions() -> list[tuple[str, str]]:
+    """Return (id, name) for every current tmux session.
+
+    Target a listed session by its id (`$3`), never by its name. tmux reads
+    a session target that starts with `$` as an id, even an exact `=` one,
+    so a session named `$work` cannot be targeted by name, and `=$0` is
+    the session with id `$0`, whatever that one is called. An id also
+    outlives a rename, and tmux never gives it to another session.
+    """
     try:
         r = subprocess.run(
-            ['tmux', 'list-sessions', '-F', '#{session_name}'],
+            ['tmux', 'list-sessions', '-F', '#{session_id}\t#{session_name}'],
             capture_output=True, text=True,
         )
     except FileNotFoundError:
         return []
     if r.returncode != 0:
         return []
-    # One name per line: a renamed session's name can hold spaces.
-    return r.stdout.splitlines()
+    # The name goes last: it can hold spaces, though never a tab or newline.
+    return [(sid, session) for sid, _, session
+            in (line.partition('\t') for line in r.stdout.splitlines())]
 
 
 def _is_hive_session(name: str, session: str) -> bool:
@@ -4036,25 +4044,30 @@ def _next_session_num(name: str, sessions: list[str]) -> int:
     return max(nums) + 1 if nums else 0
 
 
-def _sessions_of_hive(root: Path, sessions: list[str]) -> list[str]:
-    """The sessions in `sessions` whose HIVE_ROOT is hive `root`, in order.
+def _sessions_of_hive(root: Path, sessions: list[tuple[str, str]]
+                      ) -> list[tuple[str, str]]:
+    """The (id, name) `sessions` whose HIVE_ROOT is hive `root`, in order.
 
     `hive tmux` sets HIVE_ROOT on every session it makes, and renaming a
     session (prefix + `$`) keeps it, so this finds the hive's sessions
-    whatever they are called. A session whose HIVE_ROOT cannot be read is
-    not counted. `root` must be resolved.
+    whatever they are called, `$`-names included (each is read by its id).
+    A session whose HIVE_ROOT cannot be read is not counted. `root` must
+    be resolved.
     """
-    return [s for s in sessions
-            if _tmux_session_hive_root(s) == ('set', root)]
+    return [(sid, s) for sid, s in sessions
+            if _tmux_session_hive_root(sid) == ('set', root)]
 
 
-def _current_session() -> str | None:
-    """Return the current tmux session name, or None if not inside tmux."""
+def _current_session(fmt: str = '#{session_name}') -> str | None:
+    """Return the current tmux session's name, or None if not inside tmux.
+
+    `fmt` picks another field of it: `#{session_id}` for its id.
+    """
     if not os.environ.get('TMUX'):
         return None
     try:
         r = subprocess.run(
-            ['tmux', 'display-message', '-p', '#{session_name}'],
+            ['tmux', 'display-message', '-p', fmt],
             capture_output=True, text=True,
         )
     except FileNotFoundError:
@@ -6307,8 +6320,8 @@ def _tmux_start(hive: Path, color: dict, new_window: bool) -> bool:
         return _tmux_env_args(hive, name, color, number)
 
     current = _current_session()
-    state, owner = (_tmux_session_hive_root(current) if current is not None
-                    else ('unset', None))
+    state, owner = (_tmux_session_hive_root(f'={current}')
+                    if current is not None else ('unset', None))
     in_hive = state == 'set' and owner == root
 
     if new_window:
@@ -6334,14 +6347,15 @@ def _tmux_start(hive: Path, color: dict, new_window: bool) -> bool:
     sessions = _tmux_sessions()
     workspaces = _discover_workspaces(hive)
     config_path = _write_tmux_config(hive, color)
-    session_name = f'{name}-{_next_session_num(name, sessions)}'
+    session_name = (
+        f'{name}-{_next_session_num(name, [s for _, s in sessions])}')
     first_ws = workspaces[0] if workspaces else None
     start_dir = str(first_ws) if first_ws else str(hive)
 
     members = _sessions_of_hive(root, sessions)
     if members:
         # Join the existing group — windows are shared, so don't recreate them.
-        subprocess.run(['tmux', 'new-session', '-d', '-t', f'={members[0]}',
+        subprocess.run(['tmux', 'new-session', '-d', '-t', members[0][0],
                         '-s', session_name])
     else:
         subprocess.run(['tmux', 'new-session', '-d', '-s', session_name,
@@ -6368,8 +6382,11 @@ def _tmux_no_server(stderr: str) -> bool:
              or 'Connection refused' in stderr))
 
 
-def _tmux_session_hive_root(session: str) -> tuple[str, Path | None]:
-    """Read a session's HIVE_ROOT as (state, root).
+def _tmux_session_hive_root(target: str) -> tuple[str, Path | None]:
+    """Read the HIVE_ROOT of the session tmux target `target` names.
+
+    `target` is the session's id (`$3`, see _tmux_sessions), or `=name` for
+    one only known by name. Returns (state, root).
 
     Every session `hive tmux` makes has HIVE_ROOT in its session
     environment, set to the hive's absolute path. The state is:
@@ -6379,7 +6396,7 @@ def _tmux_session_hive_root(session: str) -> tuple[str, Path | None]:
       'error'  tmux could not answer, so nothing is known about it.
     """
     r = subprocess.run(
-        ['tmux', 'show-environment', '-t', f'={session}', 'HIVE_ROOT'],
+        ['tmux', 'show-environment', '-t', target, 'HIVE_ROOT'],
         capture_output=True, text=True)
     if r.returncode != 0:
         return ('unset' if 'unknown variable' in r.stderr else 'error', None)
@@ -6409,11 +6426,17 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
     is named in the output. Returns False when tmux could not be read, a
     session could not be checked or killed, or confirmation was needed and
     could not be asked for.
+
+    Every session is checked and killed by its id, and named only in the
+    output (see _tmux_sessions): so a session called `$work`, or renamed
+    while the question is open, is still handled. Each is checked again
+    just before its kill, since ids start over on a new tmux server.
     """
     name = _short_name(hive)
     root = hive.resolve()
     r = subprocess.run(
-        ['tmux', 'list-sessions', '-F', '#{session_name}\t#{session_attached}'],
+        ['tmux', 'list-sessions', '-F',
+         '#{session_id}\t#{session_attached}\t#{session_name}'],
         capture_output=True, text=True)
     if r.returncode != 0:
         if _tmux_no_server(r.stderr):
@@ -6422,19 +6445,21 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
         print(f'{CROSS()} Could not list tmux sessions: {r.stderr.strip()}',
               file=sys.stderr)
         return False
+    names: dict[str, str] = {}  # id -> name
     attached: dict[str, bool] = {}
     for line in r.stdout.splitlines():
-        session, _, count = line.partition('\t')
-        attached[session] = count not in ('', '0')
+        sid, _, rest = line.partition('\t')
+        count, _, names[sid] = rest.partition('\t')
+        attached[sid] = count not in ('', '0')
 
     targets: list[str] = []
     unreadable: list[str] = []
-    for session in attached:
-        state, owner = _tmux_session_hive_root(session)
+    for sid, session in names.items():
+        state, owner = _tmux_session_hive_root(sid)
         if state == 'error':
-            unreadable.append(session)
+            unreadable.append(sid)
         elif state == 'set' and owner == root:
-            targets.append(session)
+            targets.append(sid)
         elif not _is_hive_session(name, session):
             continue  # not named like this hive's: no need to explain
         elif state == 'unset':
@@ -6443,8 +6468,8 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
         else:
             print(f'Leaving {session} alone: its HIVE_ROOT is {owner}, '
                   f'not {root}.')
-    for session in unreadable:
-        print(f'{CROSS()} Leaving {session} alone: could not read its '
+    for sid in unreadable:
+        print(f'{CROSS()} Leaving {names[sid]} alone: could not read its '
               f'HIVE_ROOT.', file=sys.stderr)
     if not targets:
         if unreadable:
@@ -6457,7 +6482,7 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
         return True
 
     r = subprocess.run(
-        ['tmux', 'list-windows', '-a', '-F', '#{session_name}\t#{window_id}'],
+        ['tmux', 'list-windows', '-a', '-F', '#{session_id}\t#{window_id}'],
         capture_output=True, text=True)
     if r.returncode != 0:
         print(f'{CROSS()} Could not list tmux windows: {r.stderr.strip()}',
@@ -6465,11 +6490,11 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
         return False
     windows_of: dict[str, set[str]] = {}
     for line in r.stdout.splitlines():
-        session, _, window = line.partition('\t')
-        windows_of.setdefault(session, set()).add(window)
+        sid, _, window = line.partition('\t')
+        windows_of.setdefault(sid, set()).add(window)
     doomed = set().union(*(windows_of.get(s, set()) for s in targets))
-    holders = sorted(s for s, windows in windows_of.items()
-                     if s not in targets and windows & doomed)
+    holders = [s for s, windows in windows_of.items()
+               if s not in targets and windows & doomed]
     kept = doomed & set().union(*(windows_of[s] for s in holders))
     closing = len(doomed - kept)
 
@@ -6477,11 +6502,13 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
           f'session{"" if len(targets) == 1 else "s"}, closing {closing} '
           f'window{"" if closing == 1 else "s"}. Every process in them '
           f'stops.')
-    for session in targets:
-        print(f'  {session}{"  (attached)" if attached[session] else ""}')
+    for sid in targets:
+        print(f'  {names[sid]}{"  (attached)" if attached[sid] else ""}')
     if kept:
+        # A session made since the listing has no name here: show its id.
+        held_by = sorted(names.get(s, s) for s in holders)
         print(f'{len(kept)} window{" stays" if len(kept) == 1 else "s stay"} '
-              f'open: also in {", ".join(holders)}, which '
+              f'open: also in {", ".join(held_by)}, which '
               f'{"is" if len(holders) == 1 else "are"} not part of hive '
               f'{name}.')
 
@@ -6504,26 +6531,42 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
     # group that is tmux's best guess, not necessarily the session typed
     # into, which is harmless: the hive's sessions share their windows, so
     # this process lives until the last of them is gone, in any order.
-    current = _current_session()
+    def still_ours(sid: str) -> bool:
+        # tmux numbers ids from $0 on every new server, so if the server
+        # restarted while the question was open, a listed id can now name
+        # another hive's session. Check again just before each kill.
+        if _tmux_session_hive_root(sid) == ('set', root):
+            return True
+        print(f'{CROSS()} Not killing {sid} (was {names[sid]}): it is no '
+              f'longer a session of hive {name}. Did the tmux server '
+              f'restart?', file=sys.stderr)
+        return False
+
+    current = _current_session('#{session_id}')
     others = [s for s in targets if s != current]
     failed = False
-    for session in others:
-        k = subprocess.run(['tmux', 'kill-session', '-t', f'={session}'],
+    for sid in others:
+        if not still_ours(sid):
+            failed = True
+            continue
+        k = subprocess.run(['tmux', 'kill-session', '-t', sid],
                            capture_output=True, text=True)
         if k.returncode != 0:
-            print(f'{CROSS()} Could not kill {session}: {k.stderr.strip()}',
-                  file=sys.stderr)
+            print(f'{CROSS()} Could not kill {names[sid]}: '
+                  f'{k.stderr.strip()}', file=sys.stderr)
             failed = True
     ok = not failed and not unreadable
     if current in targets:
-        print(f'Killing {current} last: this command runs in its windows.',
-              flush=True)
+        if not still_ours(current):
+            return False
+        print(f'Killing {names[current]} last: this command runs in its '
+              f'windows.', flush=True)
         # Usually the kill ends this process before anything below runs.
-        k = subprocess.run(['tmux', 'kill-session', '-t', f'={current}'],
+        k = subprocess.run(['tmux', 'kill-session', '-t', current],
                            capture_output=True, text=True)
         if k.returncode != 0:
-            print(f'{CROSS()} Could not kill {current}: {k.stderr.strip()}',
-                  file=sys.stderr)
+            print(f'{CROSS()} Could not kill {names[current]}: '
+                  f'{k.stderr.strip()}', file=sys.stderr)
             return False
     if ok:
         print(f'{CHECK()} Killed every session of hive {name}.')

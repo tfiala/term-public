@@ -874,13 +874,14 @@ class TestCleanup:
         assert not world.config.exists()
 
 
-# A tmux that has one session, `busy`, whose HIVE_ROOT is FAKE_HIVE_ROOT.
+# A tmux that has one session, `$busy` (id $0), whose HIVE_ROOT is
+# FAKE_HIVE_ROOT. tmux can only target a `$`-name by the session's id.
 FAKE_TMUX = r"""#!{python}
 import os, sys
 args = sys.argv[1:]
-if args[:1] == ['list-sessions']:
-    print('busy')
-elif args[:1] == ['show-environment'] and args[2] == '=busy':
+if args == ['list-sessions', '-F', '#{{session_id}}\t#{{session_name}}']:
+    print('$0\t$busy')
+elif args[:1] == ['show-environment'] and args[2] == '$0':
     print('HIVE_ROOT=' + os.environ['FAKE_HIVE_ROOT'])
 else:
     sys.exit(1)
@@ -1030,7 +1031,7 @@ class TestMove:
         err = world.refused('apiary', 'move', 'solo',
                             str(world.home / 'src' / 'other'), cwd=world.home,
                             FAKE_HIVE_ROOT=str(world.hives['solo']))
-        assert '~/src/solo has tmux sessions open: busy' in err
+        assert '~/src/solo has tmux sessions open: $busy' in err
         assert 'hive tmux kill ~/src/solo' in err
         assert world.hives['solo'].is_dir()
         world.ok('apiary', 'move', 'solo', str(world.home / 'src' / 'other'),
