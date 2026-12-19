@@ -3061,3 +3061,284 @@ class TestRepoGoneSinceDiscovery:
         assert result.gone
         assert hive._format_pull_segment(result).endswith('skipped — gone since discovery')
         assert hive._is_notable(result, 'main')
+
+
+# --- A branch the remote no longer holds, and a detached HEAD ----------------
+
+
+class TestPullBranchNotOnRemote:
+    """A fetch that fails because the remote has no such branch is a skip.
+
+    Only the remote's own answer (ls-remote exit 2) counts. Every other
+    failed fetch stays an error with its stderr, as #27 requires.
+    """
+
+    @staticmethod
+    def _pull(repo, cache=None, push=False):
+        status = hive.analyze_repo(repo, hive._ORIGIN_REMOTE, remote_cache=cache)
+        return hive.execute_sync(status, remote_cache=cache, push=push)
+
+    @staticmethod
+    def _git_out(branch='feature', extra=None):
+        def fake_git_out(args, cwd=None):
+            if args == ['rev-parse', '--abbrev-ref', 'HEAD']:
+                return branch
+            if args == ['status', '--porcelain']:
+                return ''
+            if extra and tuple(args) in extra:
+                return extra[tuple(args)]
+            return None
+        return fake_git_out
+
+    @staticmethod
+    def _failed_fetch_git(ls_remote):
+        """_git fake: the fetch fails as git does for a missing ref; ls-remote
+        answers with the given CompletedProcess."""
+        def fake_git(args, cwd=None, timeout=None):
+            if args[0] == 'fetch':
+                return subprocess.CompletedProcess(
+                    [], 128, stdout='',
+                    stderr="fatal: couldn't find remote ref feature")
+            if args[0] == 'ls-remote':
+                return ls_remote
+            return subprocess.CompletedProcess([], 0, stdout='', stderr='')
+        return fake_git
+
+    def _run(self, tmp_path, ls_remote, **kwargs):
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        with patch.object(hive, '_git_out', side_effect=self._git_out()):
+            with patch.object(hive, '_git',
+                              side_effect=self._failed_fetch_git(ls_remote)) as mock_git:
+                result = self._pull(repo, **kwargs)
+        return result, [c.args[0] for c in mock_git.call_args_list]
+
+    def test_remote_without_the_branch_is_a_skip(self, tmp_path):
+        absent = subprocess.CompletedProcess([], 2, stdout='', stderr='')
+        result, cmds = self._run(tmp_path, absent)
+        assert result.action == hive.SyncAction.SKIP_NO_BRANCH_ON_REMOTE
+        assert result.no_branch_on_remote is True
+        assert result.pull_failed is False
+        assert result.error_lines == []
+        assert cmds == [
+            ['fetch', 'origin', 'feature'],
+            ['ls-remote', '--exit-code', 'origin', 'refs/heads/feature'],
+        ]
+
+    def test_gone_branch_is_not_pushed(self, tmp_path):
+        absent = subprocess.CompletedProcess([], 2, stdout='', stderr='')
+        result, cmds = self._run(tmp_path, absent, push=True)
+        assert result.no_branch_on_remote is True
+        assert result.pushed is False
+        assert 'push' not in [c[0] for c in cmds]
+
+    def test_branch_present_keeps_the_fetch_error(self, tmp_path):
+        present = subprocess.CompletedProcess(
+            [], 0, stdout='abc123\trefs/heads/feature\n', stderr='')
+        result, _ = self._run(tmp_path, present)
+        assert result.pull_failed is True
+        assert result.error_lines == ["fatal: couldn't find remote ref feature"]
+
+    @pytest.mark.parametrize('rc,stderr', [
+        (128, 'fatal: Could not read from remote repository.'),
+        (-1, 'timeout'),
+    ])
+    def test_unanswered_probe_keeps_the_fetch_error(self, tmp_path, rc, stderr):
+        """No answer from the remote is not evidence that the branch is gone."""
+        failed = subprocess.CompletedProcess([], rc, stdout='', stderr=stderr)
+        result, _ = self._run(tmp_path, failed)
+        assert result.pull_failed is True
+        assert result.no_branch_on_remote is False
+        assert result.error_lines == ["fatal: couldn't find remote ref feature"]
+
+    def test_detached_head_is_skipped_before_any_git_call(self, tmp_path):
+        """A detached HEAD is never fetched or merged, even on a cache hit."""
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        cache = hive.RemoteCache()
+        url = 'ssh://git@host/org/repo'
+        cache.set_remote_sha(url, 'HEAD', 'pinned')
+        git_out = self._git_out(branch='HEAD', extra={
+            ('config', '--get', 'remote.origin.url'): url,
+            ('rev-parse', 'HEAD'): 'pinned',
+        })
+        with patch.object(hive, '_git_out', side_effect=git_out):
+            with patch.object(hive, '_git') as mock_git:
+                result = self._pull(repo, cache=cache, push=True)
+        assert result.action == hive.SyncAction.SKIP_DETACHED
+        assert result.detached is True
+        assert result.cached is False
+        mock_git.assert_not_called()
+
+
+    @pytest.mark.parametrize('rc,stderr', [(-1, 'timeout'), (-1, 'gone')])
+    def test_a_fetch_that_never_finished_is_not_asked_again(
+            self, tmp_path, rc, stderr):
+        """A hung remote costs one timeout, not a second one for ls-remote."""
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+
+        def fake_git(args, cwd=None, timeout=None):
+            if args[0] == 'fetch':
+                return subprocess.CompletedProcess([], rc, stdout='', stderr=stderr)
+            return subprocess.CompletedProcess([], 2, stdout='', stderr='')
+
+        with patch.object(hive, '_git_out', side_effect=self._git_out()):
+            with patch.object(hive, '_git', side_effect=fake_git) as mock_git:
+                result = self._pull(repo)
+        assert result.pull_failed is True
+        assert result.error_lines == [stderr]
+        assert [c.args[0][0] for c in mock_git.call_args_list] == ['fetch']
+
+    def test_no_branch_name_is_not_asked_about(self, tmp_path):
+        """`(unknown)` is a placeholder, not a branch the remote could hold."""
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        absent = subprocess.CompletedProcess([], 2, stdout='', stderr='')
+        with patch.object(hive, '_git_out',
+                          side_effect=self._git_out(branch=None)):
+            with patch.object(hive, '_git',
+                              side_effect=self._failed_fetch_git(absent)) as mock_git:
+                result = self._pull(repo)
+        assert result.branch == '(unknown)'
+        assert result.pull_failed is True
+        assert 'ls-remote' not in [c.args[0][0] for c in mock_git.call_args_list]
+
+    @pytest.mark.parametrize('guard,expected', [
+        ('hold', hive.SyncAction.SKIP_HELD),
+        ('in_progress', hive.SyncAction.SKIP_IN_PROGRESS),
+        ('dirty', hive.SyncAction.SKIP_DIRTY),
+    ])
+    def test_earlier_guards_win_over_detached(self, tmp_path, guard, expected):
+        """A rebase stopped mid-way detaches HEAD: it must still read as a
+        rebase in progress, and a hold or a dirty tree as themselves."""
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        git_out = self._git_out(branch='HEAD')
+
+        def fake_git_out(args, cwd=None):
+            if guard == 'dirty' and args == ['status', '--porcelain']:
+                return ' M f.py'
+            return git_out(args, cwd=cwd)
+
+        with patch.object(hive, '_hold_reason',
+                          return_value='claimed' if guard == 'hold' else None):
+            with patch.object(hive, '_operation_in_progress',
+                              return_value='rebase' if guard == 'in_progress' else None):
+                with patch.object(hive, '_git_out', side_effect=fake_git_out):
+                    with patch.object(hive, '_git') as mock_git:
+                        result = self._pull(repo)
+        assert result.action == expected
+        mock_git.assert_not_called()
+
+
+class TestPullBranchNotOnRemoteRendering:
+    @staticmethod
+    def _status(action, branch='feature'):
+        return hive.RepoStatus(path=Path('/repo'), branch=branch,
+                               remote_profile=hive._ORIGIN_REMOTE,
+                               action=action)
+
+    def test_segments(self):
+        seg = hive._format_pull_segment(
+            self._status(hive.SyncAction.SKIP_NO_BRANCH_ON_REMOTE))
+        assert seg.endswith('feature — not on origin, skipped')
+        seg = hive._format_pull_segment(
+            self._status(hive.SyncAction.SKIP_DETACHED, branch='HEAD'))
+        assert seg.endswith('detached HEAD, skipped')
+
+    def test_notable_even_on_the_default_branch_name(self):
+        for action in (hive.SyncAction.SKIP_NO_BRANCH_ON_REMOTE,
+                       hive.SyncAction.SKIP_DETACHED):
+            assert hive._is_notable(self._status(action, branch='main'), 'main')
+
+    @pytest.mark.parametrize('action,branch,expected', [
+        (hive.SyncAction.SKIP_NO_BRANCH_ON_REMOTE, 'feature',
+         'skipped — feature is not on origin'),
+        (hive.SyncAction.SKIP_DETACHED, 'HEAD', 'skipped — detached HEAD'),
+    ])
+    def test_verbose(self, capsys, action, branch, expected):
+        status = self._status(action, branch=branch)
+        with tempfile.TemporaryDirectory() as repo:
+            with patch.object(hive, 'analyze_repo', return_value=status):
+                with patch.object(hive, 'execute_sync', return_value=status):
+                    ok = hive._pull_repo(Path(repo), push=False)
+        out = capsys.readouterr().out
+        assert ok is False
+        assert expected in out
+        assert 'pull failed' not in out
+
+
+def _git_run(*args: str, cwd: Path) -> str:
+    return subprocess.run(
+        ['git', '-c', 'user.name=hive-test', '-c', 'user.email=hive@test.invalid',
+         *args],
+        cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def remote_and_clone(tmp_path):
+    """A bare remote with main and a pushed `feature`, and a clean clone of it."""
+    remote = tmp_path / 'remote.git'
+    subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(remote)],
+                   check=True)
+    clone = tmp_path / 'clone'
+    subprocess.run(['git', 'clone', '-q', str(remote), str(clone)], check=True,
+                   capture_output=True)
+    _git_run('commit', '-q', '--allow-empty', '-m', 'one', cwd=clone)
+    _git_run('push', '-q', 'origin', 'main', cwd=clone)
+    _git_run('switch', '-q', '-c', 'feature', cwd=clone)
+    _git_run('commit', '-q', '--allow-empty', '-m', 'two', cwd=clone)
+    _git_run('push', '-q', '-u', 'origin', 'feature', cwd=clone)
+    return remote, clone
+
+
+class TestPullBranchNotOnRemoteRealGit:
+    def test_branch_deleted_on_the_remote_is_skipped(self, remote_and_clone):
+        remote, clone = remote_and_clone
+        _git_run('branch', '-q', '-D', 'feature', cwd=remote)
+        head = _git_run('rev-parse', 'HEAD', cwd=clone)
+        result = hive._sync_repo(clone)
+        assert result.no_branch_on_remote is True
+        assert result.error_lines == []
+        assert _git_run('rev-parse', 'HEAD', cwd=clone) == head
+
+    def test_branch_never_pushed_is_skipped(self, remote_and_clone):
+        _, clone = remote_and_clone
+        _git_run('switch', '-q', '-c', 'local-only', cwd=clone)
+        assert hive._sync_repo(clone).no_branch_on_remote is True
+
+    def test_unreachable_remote_is_an_error_with_its_stderr(self, remote_and_clone, tmp_path):
+        _, clone = remote_and_clone
+        _git_run('remote', 'set-url', 'origin', str(tmp_path / 'missing.git'), cwd=clone)
+        result = hive._sync_repo(clone)
+        assert result.pull_failed is True
+        assert result.no_branch_on_remote is False
+        assert result.error_lines
+
+    def test_present_branch_still_pulls(self, remote_and_clone, tmp_path):
+        remote, clone = remote_and_clone
+        other = tmp_path / 'other'
+        subprocess.run(['git', 'clone', '-q', '-b', 'feature', str(remote), str(other)],
+                       check=True, capture_output=True)
+        _git_run('commit', '-q', '--allow-empty', '-m', 'three', cwd=other)
+        _git_run('push', '-q', 'origin', 'feature', cwd=other)
+        result = hive._sync_repo(clone)
+        assert result.pulled is True
+        assert (_git_run('rev-parse', 'HEAD', cwd=clone)
+                == _git_run('rev-parse', 'HEAD', cwd=other))
+
+    def test_detached_head_stays_put_when_the_remote_moves(self, remote_and_clone, tmp_path):
+        """A pinned clone on a detached HEAD was fast-forwarded onto the
+        remote's default branch by `fetch origin HEAD`."""
+        remote, clone = remote_and_clone
+        _git_run('switch', '-q', '--detach', 'main', cwd=clone)
+        pinned = _git_run('rev-parse', 'HEAD', cwd=clone)
+        other = tmp_path / 'other'
+        subprocess.run(['git', 'clone', '-q', str(remote), str(other)],
+                       check=True, capture_output=True)
+        _git_run('commit', '-q', '--allow-empty', '-m', 'ahead', cwd=other)
+        _git_run('push', '-q', 'origin', 'main', cwd=other)
+        result = hive._sync_repo(clone)
+        assert result.detached is True
+        assert _git_run('rev-parse', 'HEAD', cwd=clone) == pinned
