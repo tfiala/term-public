@@ -9,7 +9,8 @@ and reports status or pulls.
 
 Subcommands:
   status       Show branch, sync, and working-tree status for all repos
-  pull         Fast-forward all repos (skips dirty/diverged/held ones) [--push]
+  pull         Fast-forward all repos (skips dirty/diverged/held ones, a
+               detached HEAD, and a branch not on origin) [--push]
   pr-check     Check PR status for repos on non-default branches [--clean]
   issues       List open Forgejo issues for each unique repo
   create       Clone a new repo into the hive with auto-numbered naming
@@ -271,6 +272,7 @@ class SyncAction(Enum):
     SKIP_NO_REMOTE = 'skip_no_remote'
     SKIP_NO_BRANCH_ON_REMOTE = 'skip_no_branch_on_remote'
     SKIP_GONE = 'skip_gone'
+    SKIP_DETACHED = 'skip_detached'
     ERROR = 'error'
 
 
@@ -324,6 +326,14 @@ class RepoStatus:
     @property
     def gone(self) -> bool:
         return self.action == SyncAction.SKIP_GONE
+
+    @property
+    def detached(self) -> bool:
+        return self.action == SyncAction.SKIP_DETACHED
+
+    @property
+    def no_branch_on_remote(self) -> bool:
+        return self.action == SyncAction.SKIP_NO_BRANCH_ON_REMOTE
 
 
 @dataclass
@@ -941,6 +951,20 @@ def _is_diverged(repo_path: Path, upstream: str) -> bool:
     return behind.returncode == 1 and ahead.returncode == 1
 
 
+def _branch_absent_on_remote(repo_path: Path, remote: str, branch: str) -> bool:
+    """True only when the remote answered and holds no refs/heads/<branch>.
+
+    Asked after a fetch of <branch> has failed, to tell a branch that is
+    gone from the remote (deleted when its PR merged, or never pushed) from
+    a fetch that failed for any other reason. `ls-remote --exit-code` exits
+    2 when it talked to the remote and no ref matched; any other failure
+    (unreachable remote, auth, timeout) observed nothing and is not evidence.
+    """
+    r = _git(['ls-remote', '--exit-code', remote, f'refs/heads/{branch}'],
+             cwd=repo_path, timeout=30)
+    return r.returncode == 2
+
+
 def analyze_repo(repo_path: Path, remote_profile: RemoteProfile,
                  remote_cache: RemoteCache | None = None) -> RepoStatus:
     """Analyze a repo and return the sync action to execute."""
@@ -981,6 +1005,13 @@ def analyze_repo(repo_path: Path, remote_profile: RemoteProfile,
         status.dirty_count = len(porcelain.splitlines())
         return status
 
+    # A detached HEAD is a deliberate pin (a PR head under review, a vendored
+    # commit). There is no branch to fast-forward; `fetch origin HEAD` would
+    # move it onto the remote's default branch.
+    if branch == 'HEAD':
+        status.action = SyncAction.SKIP_DETACHED
+        return status
+
     # Check pull cache — if HEAD matches last successful pull, skip
     if remote_cache is not None and remote_url:
         head_sha = _git_out(['rev-parse', 'HEAD'], cwd=repo_path)
@@ -1010,7 +1041,14 @@ def execute_sync(status: RepoStatus, remote_cache: RemoteCache | None = None,
     f = _git(['fetch', status.remote_profile.name, status.branch],
              cwd=status.path, timeout=30)
     if f.returncode != 0:
-        # A failed fetch observed nothing — report its error unchanged.
+        # A branch the remote no longer holds (deleted when its PR merged,
+        # or never pushed) is a state to report, not a failure. The remote
+        # must say so itself: any other failed fetch observed nothing, and
+        # its error is reported unchanged.
+        if _branch_absent_on_remote(status.path, status.remote_profile.name,
+                                    status.branch):
+            status.action = SyncAction.SKIP_NO_BRANCH_ON_REMOTE
+            return status
         status.action = SyncAction.ERROR
         stderr = f.stderr.strip()
         if stderr:
@@ -1104,6 +1142,15 @@ def _pull_repo(repo_path: Path, push: bool, indent: str = '  ',
               f'{result.remote_profile.name}')
         return False
 
+    if result.detached:
+        print(f'{indent}{CROSS()} skipped — detached HEAD')
+        return False
+
+    if result.no_branch_on_remote:
+        print(f'{indent}{CROSS()} skipped — {result.branch} is not on '
+              f'{result.remote_profile.name}')
+        return False
+
     if result.pull_failed:
         print(f'{indent}{CROSS()} pull failed on {result.branch}')
         for line in result.error_lines:
@@ -1147,6 +1194,13 @@ def _format_pull_segment(result: RepoStatus) -> str:
     if result.diverged:
         return f'{CROSS()} {result.branch} — diverged, skipped'
 
+    if result.detached:
+        return f'{CROSS()} detached HEAD, skipped'
+
+    if result.no_branch_on_remote:
+        return (f'{CROSS()} {result.branch} — not on '
+                f'{result.remote_profile.name}, skipped')
+
     if result.pull_failed:
         return f'{CROSS()} {result.branch} — pull failed'
 
@@ -1176,6 +1230,8 @@ def _is_notable(result: RepoStatus, default_branch: str) -> bool:
         or result.diverged
         or result.in_progress
         or result.held
+        or result.detached
+        or result.no_branch_on_remote
         or result.pull_failed
         or result.push_failed
     )
