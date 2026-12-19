@@ -577,6 +577,32 @@ window 10 in a hive session. For any window number, press backtick+`'`, enter
 the number, and press Enter. Numbered workspaces are assigned to windows in
 numeric suffix order (`wg-2` before `wg-10`).
 
+## Hive PR lookups
+
+`hive pr-check`, the tmux window labels and the turn indicator look up PRs
+through the forge's CLI: `fj` for a Forgejo remote, `gh` or a gh-compatible
+program for a GitHub one. A remote is on GitHub when its host is `github.com`,
+or an SSH host alias that `ssh -G` resolves to `github.com`.
+
+Some GitHub owners' repos are visible only to another account, for example
+through a wrapper that runs `gh` with its own config. Name that program per
+owner (org or user) in the global git config:
+
+```bash
+git config --global gh-org.someorg.command ghsomeorg
+```
+
+The owner comes from the remote's path and matches without regard to case.
+The program runs in place of `gh` with the same arguments, without a shell or
+word splitting. An owner without an entry uses plain `gh`. hive reads only the
+`command` entries of the global config, once per run, and the last entry for an
+owner wins. A missing or unreadable global config counts as no entries. A
+malformed one fails every GitHub lookup with git's own error text instead of
+falling back to plain `gh`, which may be the wrong account.
+
+`hive pr-check` shows a failed lookup as `✗ <branch> (PR lookup failed:
+<reason>)`, never as "no PR", and `--clean` leaves that branch alone.
+
 ## Moving and cleaning up hives
 
 ```bash

@@ -688,6 +688,11 @@ class TestTurnProcessIdentity:
             assert hive._turn_process_snapshot({'/dev/ttys001'}) is None
 
 
+def _ssh_alias_stub(host):
+    """Stand-in for `ssh -G`: one alias for github.com, other hosts as is."""
+    return 'github.com' if host == 'github-someorg' else host
+
+
 class TestTurnRoles:
     def test_role_command_writes_role_and_exact_pair_binding(self, tmp_path,
                                                                capsys):
@@ -754,14 +759,31 @@ class TestTurnRoles:
                 tmp_path, 'ssh://forgejo/acme/widget', 'feat/thing', 'main') \
                 == 'reviewer'
 
-    @pytest.mark.parametrize(('remote', 'cli'), [
+    @pytest.mark.parametrize(('remote', 'dialect'), [
         ('git@github.com:acme/widget', 'gh'),
         ('https://github.com/acme/widget', 'gh'),
+        ('git@github-someorg:someorg/widget', 'gh'),
         ('ssh://git@forgejo.home/acme/widget', 'fj'),
         ('git@notgithub.com:acme/widget', 'fj'),
     ])
-    def test_pr_cli_selection_uses_the_exact_remote_host(self, remote, cli):
-        assert hive._turn_cli_for_remote(remote) == cli
+    def test_pr_cli_selection_follows_the_resolved_remote_host(
+            self, monkeypatch, remote, dialect):
+        monkeypatch.setattr(hive, '_gh_org_config', ({}, None))
+        monkeypatch.setattr(hive, '_ssh_hostname', _ssh_alias_stub)
+        assert hive._pr_cli_for_remote(remote)[0] == dialect
+
+    @pytest.mark.parametrize(('remote', 'expected'), [
+        ('git@github.com:acme/widget', 'reviewer'),
+        ('git@github-someorg:someorg/widget', 'reviewer'),
+        ('ssh://git@git.example.com/acme/widget', None),
+    ])
+    def test_github_fetch_shape_follows_the_resolved_remote_host(
+            self, tmp_path, monkeypatch, remote, expected):
+        monkeypatch.setattr(hive, '_ssh_hostname', _ssh_alias_stub)
+        fetched = 'fetch origin refs/pull/7/head:feat/thing: storing head'
+        with patch.object(hive, '_git_out', return_value=fetched):
+            assert hive._derive_turn_role(
+                tmp_path, remote, 'feat/thing', 'main') == expected
 
     def test_missing_reflog_does_not_latch(self, tmp_path):
         with patch.object(hive, '_git_out', return_value=None):
@@ -1005,6 +1027,12 @@ class TestTurnPrivateCache:
 
 
 class TestTurnPrLookup:
+    @pytest.fixture(autouse=True)
+    def _no_gh_org_config(self, monkeypatch):
+        """Keep lookups off the real global git config and ssh config."""
+        monkeypatch.setattr(hive, '_gh_org_config', ({}, None))
+        monkeypatch.setattr(hive, '_ssh_hostname', _ssh_alias_stub)
+
     @pytest.mark.parametrize(('pr', 'expected'), [
         ({'state': 'OPEN', 'merged': False,
           'mergedAt': '0001-01-01T00:00:00Z'}, 'open'),
@@ -1160,6 +1188,45 @@ class TestTurnPrLookup:
                 ('wanted',), time.monotonic() + 5)
         assert result['state'] == expected
         assert result['head_sha'] == 'wanted'
+
+    def test_github_lookup_runs_the_owners_configured_program(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            hive, '_gh_org_config', ({'someorg': 'ghsomeorg'}, None))
+        with patch.object(
+                hive, '_run_turn_pr_cli', side_effect=[[], []]) as run:
+            result = hive._lookup_turn_pr(
+                tmp_path, ('git@github-someorg:SomeOrg/widget', 'feat/thing'),
+                ('wanted',), time.monotonic() + 5)
+        assert result == {'state': 'none'}
+        assert [c.args[0] for c in run.call_args_list] == ['ghsomeorg'] * 2
+        assert run.call_args_list[1].args[2][-2:] == [
+            '--search', 'sort:updated-desc']
+
+    def test_unreadable_gh_org_config_fails_with_gits_text(
+            self, tmp_path, monkeypatch):
+        error = 'fatal: bad config line 3 in file /cfg/gitconfig'
+        monkeypatch.setattr(hive, '_gh_org_config', ({}, error))
+        with patch.object(hive, '_run_turn_pr_cli') as run:
+            result = hive._lookup_turn_pr(
+                tmp_path, ('git@github.com:someorg/widget', 'feat/thing'),
+                ('wanted',), time.monotonic() + 5)
+        run.assert_not_called()
+        assert result['state'] == 'unknown'
+        assert error in result['reason']
+        assert result['_cacheable'] is False
+
+    def test_forgejo_lookup_ignores_a_broken_gh_org_config(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(hive, '_gh_org_config', ({}, 'fatal: broken'))
+        with patch.object(
+                hive, '_run_turn_pr_cli', side_effect=[[], []]) as run:
+            result = hive._lookup_turn_pr(
+                tmp_path, ('ssh://git@git.example.com/acme/widget',
+                           'feat/thing'),
+                ('wanted',), time.monotonic() + 5)
+        assert result == {'state': 'none'}
+        assert {c.args[0] for c in run.call_args_list} == {'fj'}
 
     def test_lookup_failure_is_unknown_and_not_cacheable(self, tmp_path):
         with patch.object(hive, '_run_turn_pr_cli', return_value=None):

@@ -46,6 +46,10 @@ Hold marker:
   git config hive.hold "<reason>"    # pull sweeps skip this repo, printing the reason
   git config --unset hive.hold       # release the hold
 
+GitHub PR lookups (pr-check, window labels, tmux pairs):
+  git config --global gh-org.<owner>.command <program>
+      # that GitHub owner's lookups run <program> in place of gh
+
 Examples:
   hive.py status
   hive.py pull
@@ -1644,65 +1648,269 @@ def _resolve_branches_for_hive(hive: Path) -> None:
     print()
 
 
+# --- PR CLI selection ---------------------------------------------------------
+#
+# PR lookups (pr-check, window labels, tmux pairs) run `fj` on a Forgejo
+# remote and a gh-compatible program on a GitHub one. A remote is GitHub when
+# its host is github.com, or is an SSH host alias that `ssh -G` resolves to
+# it. Each GitHub owner (org or user) may name its own program in the global
+# git config, the setting other local tools read too:
+#
+#   git config --global gh-org.<owner>.command <program>
+#
+# The program runs in place of `gh` with the same arguments: no shell and no
+# splitting. An owner without an entry uses plain `gh`.
+
+_GITHUB_HOSTS = frozenset({'github.com', 'ssh.github.com'})
+_GH_ORG_TIMEOUT = 5.0  # seconds — a local config read
+_SSH_RESOLVE_TIMEOUT = 1.0  # seconds — `ssh -G` reads local config only
+
+# Read once per hive invocation: the global config, and each SSH host's
+# resolution. Lookups run in threads, so both sit behind one lock.
+_PR_CLI_LOCK = threading.Lock()
+_gh_org_config: tuple[dict[str, str], str | None] | None = None
+_ssh_hostnames: dict[str, str] = {}
+
+
+class _PrCliError(Exception):
+    """A PR lookup cannot choose its program; the message says why."""
+
+
+def _parse_gh_org_commands(raw: str) -> dict[str, str]:
+    """Map each lowercased owner to its program, from `git config -z` output.
+
+    Entries are NUL-terminated, key and value split by the first newline, so
+    a value holding a newline stays one value. Only ``gh-org.<owner>.command``
+    counts, and the last entry for an owner wins. A key with no value maps to
+    '' so its lookups fail instead of quietly using plain `gh`.
+    """
+    commands: dict[str, str] = {}
+    for entry in raw.split('\0'):
+        key, _newline, value = entry.partition('\n')
+        if not key.startswith('gh-org.'):
+            continue
+        owner, _dot, variable = key[len('gh-org.'):].rpartition('.')
+        if owner and variable == 'command':
+            commands[owner.lower()] = value
+    return commands
+
+
+def _read_gh_org_config() -> tuple[dict[str, str], str | None]:
+    """Read the gh-org entries from the global git config.
+
+    Returns (commands, error). git exits 1 for a missing or unreadable file
+    and for a config without entries: all mean no entries, so every owner
+    uses plain `gh`. Any other failure, such as a malformed file, returns
+    git's own error text.
+    """
+    try:
+        result = subprocess.run(
+            ['git', 'config', '--global', '-z', '--get-regexp', r'^gh-org\.'],
+            capture_output=True, encoding='utf-8', errors='surrogateescape',
+            timeout=_GH_ORG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {}, 'git config timed out'
+    except OSError as exc:
+        return {}, f'git config: {exc}'
+    if result.returncode == 1:
+        return {}, None
+    if result.returncode != 0:
+        text = '; '.join(line.strip() for line in result.stderr.splitlines()
+                         if line.strip())
+        return {}, text or f'git config exited {result.returncode}'
+    return _parse_gh_org_commands(result.stdout), None
+
+
+def _gh_org_command(owner: str) -> str:
+    """Return the program for one GitHub owner's PR lookups.
+
+    Raises _PrCliError when the global config could not be read or the
+    owner's entry is empty: such a lookup fails rather than quietly use
+    plain `gh`, which may be the wrong account.
+    """
+    global _gh_org_config
+    with _PR_CLI_LOCK:
+        if _gh_org_config is None:
+            _gh_org_config = _read_gh_org_config()
+        commands, error = _gh_org_config
+    if error is not None:
+        raise _PrCliError(f'gh-org config: {error}')
+    program = commands.get(owner.lower(), 'gh')
+    if not program:
+        raise _PrCliError(f'gh-org.{owner}.command is empty')
+    return program
+
+
+def _ssh_hostname(host: str) -> str:
+    """Resolve an SSH host alias to its real hostname with `ssh -G`.
+
+    Falls back to the host itself when ssh cannot say.
+    """
+    with _PR_CLI_LOCK:
+        cached = _ssh_hostnames.get(host)
+    if cached is not None:
+        return cached
+    resolved = host
+    if not host.startswith('-'):
+        try:
+            result = subprocess.run(
+                ['ssh', '-G', '--', host], capture_output=True, text=True,
+                errors='replace', stdin=subprocess.DEVNULL,
+                timeout=_SSH_RESOLVE_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+        if result is not None and result.returncode == 0:
+            for line in result.stdout.splitlines():
+                name, _space, value = line.partition(' ')
+                if name == 'hostname' and value.strip():
+                    resolved = value.strip().lower()
+                    break
+    with _PR_CLI_LOCK:
+        _ssh_hostnames[host] = resolved
+    return resolved
+
+
+def _remote_host_owner(remote: str) -> tuple[str, str, bool]:
+    """Split a git remote into (host, owner, reached over SSH).
+
+    Handles URL remotes (``https://host/owner/repo``,
+    ``ssh://user@host/owner/repo``) and scp-like ones
+    (``user@host:owner/repo``). A local path has no host.
+    """
+    if '://' in remote:
+        parsed = urlparse(remote)
+        host = (parsed.hostname or '').lower()
+        path = parsed.path
+        over_ssh = 'ssh' in parsed.scheme.lower()
+    else:
+        authority, colon, path = remote.partition(':')
+        if not colon or '/' in authority:
+            return '', '', False
+        host = authority.rpartition('@')[2].lower()
+        over_ssh = True
+    owner = path.lstrip('/').partition('/')[0]
+    return host, owner, over_ssh
+
+
+def _is_github_remote(remote: str) -> bool:
+    """True for a github.com remote, directly or through an SSH host alias."""
+    host, _owner, over_ssh = _remote_host_owner(remote)
+    if not host:
+        return False
+    if host in _GITHUB_HOSTS:
+        return True
+    return over_ssh and _ssh_hostname(host) in _GITHUB_HOSTS
+
+
+def _pr_cli_for_remote(remote: str) -> tuple[str, str]:
+    """Choose (dialect, program) for one remote's PR lookups.
+
+    A GitHub remote gets the gh dialect and its owner's program; any other
+    remote gets `fj`. Raises _PrCliError when a GitHub owner's program cannot
+    be chosen.
+    """
+    if not _is_github_remote(remote):
+        return 'fj', 'fj'
+    return 'gh', _gh_org_command(_remote_host_owner(remote)[1])
+
+
 # --- PR Check -----------------------------------------------------------------
 
 _PR_TIMEOUT = 15  # seconds — API calls may be slower than local git
+_PR_ERROR_MAX = 200  # characters of a failed lookup's reason to show
 
 
 def _classify_pr(pr: dict) -> str:
-    """Derive a canonical state from a single PR response object."""
-    if pr.get('merged') or pr.get('merged_at'):
+    """Derive a canonical state from a single fj or gh PR object."""
+    state = str(pr.get('state') or '').lower()
+    if pr.get('merged') or pr.get('merged_at') or state == 'merged':
         return 'merged'
-    if pr.get('state') == 'open':
+    if state == 'open':
         return 'open'
     return 'closed'
 
 
-def _get_pr_info(repo_path: Path, branch: str) -> dict | None:
-    """Query fj for PR info for the given branch.
+def _pr_lookup_error(reason: str) -> dict:
+    """A failed lookup, kept apart from "no PR" so it never reads as one."""
+    return {'state': 'error', 'error': reason[:_PR_ERROR_MAX]}
 
-    Returns dict with keys: number, title, state ('open', 'merged', 'closed')
-    or None if no PR found or fj unavailable.
+
+def _first_line(text: str) -> str:
+    """The first non-blank line of a command's stderr, stripped."""
+    return next((line.strip() for line in text.splitlines() if line.strip()),
+                '')
+
+
+def _get_pr_info(repo_path: Path, branch: str) -> dict | None:
+    """Look up the PR for a branch through the repo's forge CLI.
+
+    Returns a dict with keys number, title and state ('open', 'merged',
+    'closed'); None when the forge reports no PR for the branch; or
+    {'state': 'error', 'error': reason} when the lookup failed.
 
     When multiple PRs match the same branch name (reuse), an open PR always
     wins — ``--clean`` must never delete a branch that still has a live PR.
     If none are open, the most recent closed/merged PR is returned.
     """
     try:
+        origin = _git(['config', '--get', 'remote.origin.url'],
+                      cwd=repo_path, timeout=_PR_TIMEOUT)
+    except OSError as exc:
+        return _pr_lookup_error(f'git: {exc.strerror or exc}')
+    if origin.returncode != 0:
+        return _pr_lookup_error(
+            _first_line(origin.stderr) or 'no origin remote')
+    try:
+        dialect, program = _pr_cli_for_remote(
+            _normalize_origin_url(origin.stdout.strip()))
+    except _PrCliError as exc:
+        return _pr_lookup_error(str(exc))
+    fields = (['--json'] if dialect == 'fj'
+              else ['--json', 'number,title,state'])
+    try:
         r = subprocess.run(
-            ['fj', 'pr', 'list', '--head', branch, '--state', 'all',
-             '--limit', '5', '--json'],
-            capture_output=True, text=True, cwd=repo_path, timeout=_PR_TIMEOUT,
+            [program, 'pr', 'list', '--head', branch, '--state', 'all',
+             '--limit', '5', *fields],
+            capture_output=True, text=True, errors='replace', cwd=repo_path,
+            timeout=_PR_TIMEOUT,
         )
-        if r.returncode != 0:
-            return None
-        stdout = r.stdout.strip()
-        if not stdout or stdout == 'null':
-            return None
-        prs = json.loads(stdout)
-        if not prs:
-            return None
-
-        # If any PR for this branch is open, report the open one.
-        # This prevents --clean from deleting a reused branch that has a
-        # new, live PR even if older closed/merged entries also exist.
-        chosen = prs[0]
-        chosen_state = _classify_pr(chosen)
-        if chosen_state != 'open':
-            for pr in prs[1:]:
-                if _classify_pr(pr) == 'open':
-                    chosen = pr
-                    chosen_state = 'open'
-                    break
-
-        return {
-            'number': chosen.get('number', 0),
-            'title': chosen.get('title', ''),
-            'state': chosen_state,
-        }
-    except (subprocess.TimeoutExpired, json.JSONDecodeError, KeyError,
-            TypeError, AttributeError, FileNotFoundError, OSError):
+    except subprocess.TimeoutExpired:
+        return _pr_lookup_error(f'{program} timed out')
+    except OSError as exc:
+        return _pr_lookup_error(f'{program}: {exc.strerror or exc}')
+    if r.returncode != 0:
+        return _pr_lookup_error(
+            _first_line(r.stderr) or f'{program} exited {r.returncode}')
+    stdout = r.stdout.strip()
+    if not stdout or stdout == 'null':
         return None
+    try:
+        prs = json.loads(stdout)
+    except json.JSONDecodeError:
+        return _pr_lookup_error(f'{program} returned unreadable output')
+    if not isinstance(prs, list) or not all(
+            isinstance(pr, dict) for pr in prs):
+        return _pr_lookup_error(f'{program} returned unexpected output')
+    if not prs:
+        return None
+
+    # If any PR for this branch is open, report the open one.
+    # This prevents --clean from deleting a reused branch that has a
+    # new, live PR even if older closed/merged entries also exist.
+    chosen = prs[0]
+    chosen_state = _classify_pr(chosen)
+    if chosen_state != 'open':
+        for pr in prs[1:]:
+            if _classify_pr(pr) == 'open':
+                chosen = pr
+                chosen_state = 'open'
+                break
+
+    return {
+        'number': chosen.get('number', 0),
+        'title': chosen.get('title', ''),
+        'state': chosen_state,
+    }
 
 
 def _clean_pr_branch(repo_path: Path, branch: str) -> dict:
@@ -1796,7 +2004,10 @@ def _pr_check_single_hive(hive: Path, clean: bool) -> None:
         pr = pr_results.get(str(rp))
         name_pad = ' ' * (max_name - len(rp.name))
 
-        if pr:
+        if pr and pr['state'] == 'error':
+            failed = C.dim(f'(PR lookup failed: {pr["error"]})')
+            line = f'  {rp.name}{name_pad}  {CROSS()} {branch} {failed}'
+        elif pr:
             pr_label = f'#{pr["number"]} {pr["title"]}'
             if pr['state'] == 'open':
                 indicator = C.green('●')
@@ -4280,14 +4491,6 @@ def _turn_pair_binding(pair_key: tuple[str, str]) -> str:
     return f'{pair_key[0]}#{pair_key[1]}'
 
 
-def _turn_remote_host(remote: str) -> str:
-    """Extract a normalized host from URL and scp-style git remotes."""
-    if '://' in remote:
-        return (urlparse(remote).hostname or '').lower()
-    authority = remote.split(':', 1)[0]
-    return authority.rsplit('@', 1)[-1].lower()
-
-
 def _turn_declared_role(value: str,
                         pair_key: tuple[str, str]) -> str | None:
     """Return a declaration only when its embedded pair key still matches."""
@@ -4322,10 +4525,10 @@ def _derive_turn_role(workspace: Path, remote: str, branch: str,
     if oldest in reviewer_sources:
         return 'reviewer'
     lowered = oldest.lower()
-    if (_turn_remote_host(remote) == 'github.com'
-            and lowered.startswith('fetch ')
+    if (lowered.startswith('fetch ')
             and (f'/{branch.lower()}' in lowered
-                 or 'refs/pull/' in lowered)):
+                 or 'refs/pull/' in lowered)
+            and _is_github_remote(remote)):
         return 'reviewer'
     return None
 
@@ -4652,12 +4855,7 @@ def _bust_turn_mutable_cache() -> None:
         _write_private_json(path, data)
 
 
-def _turn_cli_for_remote(remote: str) -> str:
-    """Choose the repository's native PR CLI without crossing host APIs."""
-    return 'gh' if _turn_remote_host(remote) == 'github.com' else 'fj'
-
-
-def _run_turn_pr_cli(cli: str, repo_path: Path, args: list[str],
+def _run_turn_pr_cli(program: str, repo_path: Path, args: list[str],
                      deadline: float) -> list | dict | None:
     """Run one JSON PR command within both lookup deadlines."""
     remaining = deadline - time.monotonic()
@@ -4665,8 +4863,8 @@ def _run_turn_pr_cli(cli: str, repo_path: Path, args: list[str],
         return None
     try:
         result = subprocess.run(
-            [cli, 'pr', *args], cwd=repo_path, capture_output=True, text=True,
-            timeout=min(_TURN_LOOKUP_TIMEOUT, remaining))
+            [program, 'pr', *args], cwd=repo_path, capture_output=True,
+            text=True, timeout=min(_TURN_LOOKUP_TIMEOUT, remaining))
     except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
@@ -4724,12 +4922,15 @@ def _latest_turn_comment(comments: object) -> dict | None:
 def _lookup_turn_pr(repo_path: Path, pair_key: tuple[str, str],
                     heads: tuple[str, ...], deadline: float) -> dict:
     """Resolve live PR state conservatively for one remote/branch group."""
-    cli = _turn_cli_for_remote(pair_key[0])
+    try:
+        dialect, program = _pr_cli_for_remote(pair_key[0])
+    except _PrCliError as exc:
+        return {'state': 'unknown', 'reason': str(exc), '_cacheable': False}
     fields = 'number,title,state,headRefOid,updatedAt,mergedAt'
-    if cli == 'fj':
+    if dialect == 'fj':
         fields += ',merged'
     open_prs = _run_turn_pr_cli(
-        cli, repo_path,
+        program, repo_path,
         ['list', '--head', pair_key[1], '--state', 'open', '--limit', '2',
          '--json', fields], deadline)
     if not isinstance(open_prs, list):
@@ -4745,12 +4946,12 @@ def _lookup_turn_pr(repo_path: Path, pair_key: tuple[str, str],
         view_fields = 'number,title,state,headRefOid,mergedAt,comments'
         view_jq = ('{number,title,state,headRefOid,mergedAt,'
                    'comments:(.comments[-1:] // [])}')
-        if cli == 'fj':
+        if dialect == 'fj':
             view_fields += ',merged'
             view_jq = ('{number,title,state,headRefOid,mergedAt,merged,'
                        'comments:(.comments[-1:] // [])}')
         viewed = _run_turn_pr_cli(
-            cli, repo_path,
+            program, repo_path,
             ['view', str(number), '--json', view_fields, '--jq', view_jq],
             deadline)
         if not isinstance(viewed, dict):
@@ -4770,21 +4971,21 @@ def _lookup_turn_pr(repo_path: Path, pair_key: tuple[str, str],
     if len(heads) != 1:
         return {'state': 'unknown', 'reason': 'mixed local HEADs'}
     terminal_args = ['list']
-    if cli == 'gh':
+    if dialect == 'gh':
         terminal_args += ['--head', pair_key[1]]
     terminal_args += [
         '--state', 'all', '--limit', str(_TURN_TERMINAL_LIMIT),
         '--json', fields]
-    if cli == 'gh':
+    if dialect == 'gh':
         terminal_args += ['--search', 'sort:updated-desc']
     terminal = _run_turn_pr_cli(
-        cli, repo_path, terminal_args, deadline)
+        program, repo_path, terminal_args, deadline)
     if not isinstance(terminal, list):
         return {'state': 'unknown', 'reason': 'lookup failed',
                 '_cacheable': False}
     matching = [pr for pr in terminal
                 if isinstance(pr, dict) and pr.get('headRefOid') == heads[0]]
-    if cli == 'fj' and len(matching) > 1:
+    if dialect == 'fj' and len(matching) > 1:
         return {'state': 'unknown', 'reason': 'multiple PRs at local HEAD'}
     for pr in matching:
         state = _turn_pr_state(pr)
