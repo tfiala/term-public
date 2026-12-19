@@ -3876,12 +3876,35 @@ _TMUX_DIR = Path('/tmp/hive-tmux')
 _TMUX_PANE_PATH = '#{?pane_current_path,#{pane_current_path},#{pane_start_path}}'
 _TMUX_NEW_PANE_PATH = '#{?pane_start_path,#{pane_start_path},#{pane_current_path}}'
 
+
+def _tmux_shell_word(var: str) -> str:
+    """A tmux format that hands format variable `var` to the shell as one word.
+
+    The generated hooks and bindings run hive through the shell, once tmux
+    has expanded their formats. In `"#{var}"` the shell would still act on
+    a `$`, backquote or `"` in the value: a directory named `$(…)` would
+    run it, and a session id like `$3` would turn into the shell's third
+    argument. tmux's `q:` escapes every character the shell acts on, so
+    the value arrives as it is. `q:` makes no word of an empty value, which
+    would shift the arguments after it, so an empty value is passed as `""`.
+    Inside a tmux "…" string, escape the `"` (see _tmux_quoted).
+    """
+    return '#{?#{==:#{' + var + '},},"",#{q:' + var + '}}'
+
+
+def _tmux_quoted(text: str) -> str:
+    """`text` as the inside of a tmux "…" string, for a config file."""
+    return text.replace('\\', '\\\\').replace('"', '\\"')
+
+
 # The session, as the generated hooks and bindings hand it to hive: its id,
-# which hive targets it by (see _tmux_sessions). They run hive through the
-# shell, which would expand an id like `$3`, quoted with `"` or not, to its
-# own third argument. tmux's `q:` escapes it (`\$3`), so the shell passes
-# `$3` on. `#{q:session_name}` is safe the same way, whatever the name holds.
-_TMUX_SESSION_ARG = '#{q:session_id}'
+# which hive targets it by (see _tmux_sessions).
+_TMUX_SESSION_ARG = _tmux_shell_word('session_id')
+# _TMUX_NEW_PANE_PATH, as one shell word.
+_TMUX_NEW_PANE_PATH_ARG = ('#{?pane_start_path,'
+                           + _tmux_shell_word('pane_start_path') + ','
+                           + _tmux_shell_word('pane_current_path') + '}')
+
 
 # Per-hive color palette, assigned by position in the apiary config.
 # `rgb`/`c256` drive the `--list` output and the HIVE_COLOR_* env vars; the
@@ -4165,6 +4188,19 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
     """
     name = _short_name(hive)
     hive_root = str(hive.resolve())
+    # Every tmux value on a command line the shell runs goes in as one
+    # shell word (see _tmux_shell_word). The hooks and status-right sit
+    # inside a tmux "…" string, so theirs go through _tmux_quoted as well.
+    pane_path = _tmux_shell_word('pane_current_path')
+    window = _tmux_shell_word('window_id')
+    session = _TMUX_SESSION_ARG
+    popup = ('hive tmux popup --client ' + _tmux_shell_word('client_name')
+             + ' --pane ' + _tmux_shell_word('pane_id') + ' --cwd '
+             + pane_path)
+    status_context = 'hive tmux status-context ' + ' '.join(
+        _tmux_shell_word(var) for var in (
+            'pane_current_path', 'client_width', 'session_name',
+            'session_windows'))
     lines = [
         f'# Generated tmux config for hive: {name}',
         f'# Color theme: {color["name"]}',
@@ -4190,9 +4226,7 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         'set status-right-length 60',
         'set status-right "'
         '#{?@hive_turn_pair_line, #{@hive_turn_pair_line},}'
-        ' #(hive tmux status-context '
-        '\\"#{pane_current_path}\\" \\"#{client_width}\\" '
-        '#{q:session_name} \\"#{session_windows}\\")'
+        ' #(' + _tmux_quoted(status_context) + ')'
         '%H:%M PT "',
         '',
         '# Window naming',
@@ -4202,11 +4236,15 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         '# Window label and user-paced turn update hooks (session-scoped)',
         '# A new window is labeled from the directory it was opened in: its',
         '# process may not have reached that directory when the hook runs.',
-        'set-hook after-new-window   "run-shell -b \'hive tmux label-window \\"'
-        + _TMUX_NEW_PANE_PATH + '\\" \\"#{window_id}\\"\'"',
-        'set-hook after-select-window "run-shell -b \'hive tmux label-window \\"#{pane_current_path}\\" \\"#{window_id}\\"; hive tmux turn-refresh '
-        + _TMUX_SESSION_ARG + ' --if-idle >/dev/null\'"',
-        'set-hook after-select-pane   "run-shell -b \'hive tmux label-window \\"#{pane_current_path}\\" \\"#{window_id}\\"\'"',
+        'set-hook after-new-window   "' + _tmux_quoted(
+            'run-shell -b \'hive tmux label-window '
+            f'{_TMUX_NEW_PANE_PATH_ARG} {window}\'') + '"',
+        'set-hook after-select-window "' + _tmux_quoted(
+            f'run-shell -b \'hive tmux label-window {pane_path} {window};'
+            f' hive tmux turn-refresh {session} --if-idle >/dev/null\'') + '"',
+        'set-hook after-select-pane   "' + _tmux_quoted(
+            f'run-shell -b \'hive tmux label-window {pane_path} {window}\'')
+        + '"',
         '',
         '# Keybindings — tmux keybindings are global (not session-scoped), so',
         '# every hive-specific binding guards on $HIVE_ROOT and falls back to',
@@ -4221,8 +4259,8 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         'if [ -n "$HIVE_NAME" ]; then'
         '  CONF="/tmp/hive-tmux/$HIVE_NAME.conf";'
         '  [ -f "$CONF" ] && tmux source-file "$CONF" &&'
-        f'    hive tmux turn-refresh {_TMUX_SESSION_ARG} >/dev/null &&'
-        f'    hive tmux refresh-labels {_TMUX_SESSION_ARG} &&'
+        f'    hive tmux turn-refresh {session} >/dev/null &&'
+        f'    hive tmux refresh-labels {session} &&'
         '    tmux display-message "Reloaded: $CONF"'
         '    || tmux display-message "Reload failed: $CONF";'
         'else'
@@ -4248,7 +4286,7 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         '# backtick + a: run-dsl status popup (hive only)',
         'bind a run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive tmux runs --hive-root "$HIVE_ROOT";'
+        f'  {popup} hive tmux runs --hive-root "$HIVE_ROOT";'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
@@ -4256,8 +4294,7 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         '# backtick + p: implementer/reviewer turn pairs (hive only)',
         'bind p run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive tmux pairs '
-        + _TMUX_SESSION_ARG + ';'
+        f'  {popup} hive tmux pairs {session};'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
@@ -4266,21 +4303,21 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         'bind g run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
         '  tmux display-message "Hive: fetching status..." &&'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive --color status --compact;'
+        f'  {popup} hive --color status --compact;'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
         'bind G run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
         '  tmux display-message "Hive: pulling repos..." &&'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive --color pull --compact;'
+        f'  {popup} hive --color pull --compact;'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
         'bind C-g run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
         '  tmux display-message "Hive: pulling + pushing repos..." &&'
-        '  hive tmux popup --client "#{client_name}" --pane "#{pane_id}" --cwd "#{pane_current_path}" hive --color pull --compact --push;'
+        f'  {popup} hive --color pull --compact --push;'
         'else'
         '  tmux display-message "Not in a hive session";'
         'fi\'',
@@ -4288,8 +4325,8 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         '# backtick + R: force-refresh all window labels (hive only)',
         'bind R run-shell -b \''
         'if [ -n "$HIVE_ROOT" ]; then'
-        f'  hive tmux turn-refresh {_TMUX_SESSION_ARG} --bust-cache >/dev/null &&'
-        f'    hive tmux refresh-labels {_TMUX_SESSION_ARG} &&'
+        f'  hive tmux turn-refresh {session} --bust-cache >/dev/null &&'
+        f'    hive tmux refresh-labels {session} &&'
         '    tmux display-message "Labels refreshed" ||'
         '    tmux display-message "Label refresh failed";'
         'else'

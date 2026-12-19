@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -156,8 +157,10 @@ class TestGenerateTmuxConfig:
         popup_lines = [line for line in conf.splitlines()
                        if 'hive tmux popup' in line]
         assert len(popup_lines) == 5
-        assert all('--client "#{client_name}"' in line
-                   and '--pane "#{pane_id}"' in line for line in popup_lines)
+        client = hive._tmux_shell_word('client_name')
+        pane = hive._tmux_shell_word('pane_id')
+        assert all(f'--client {client} --pane {pane} ' in line
+                   for line in popup_lines)
 
     def test_status_right_is_bounded(self, fake_hive):
         conf = hive._generate_tmux_config(fake_hive, hive._SHELL_PALETTE[0])
@@ -166,28 +169,46 @@ class TestGenerateTmuxConfig:
         assert '#(hive tmux turn-refresh' not in conf
         assert 'rev-parse --abbrev-ref HEAD' not in conf
 
-    def test_hooks_and_bindings_pass_the_session_id_quoted_for_the_shell(
-            self, fake_hive):
-        # hive targets a session by its id (#73). The shell would expand an
-        # id like `$3`, bare or in `"`, so tmux's `q:` escapes it. A name
-        # reaches the shell only for display, escaped the same way.
+    def test_hooks_and_bindings_pass_the_session_id(self, fake_hive):
+        # hive targets a session by its id (#73); its name reaches the
+        # shell only for status-context's display.
         conf = hive._generate_tmux_config(fake_hive, hive._SHELL_PALETTE[0])
-        assert hive._TMUX_SESSION_ARG == '#{q:session_id}'
-        assert conf.count('refresh-labels #{q:session_id} &&') == 2
+        session = hive._TMUX_SESSION_ARG
+        assert session == hive._tmux_shell_word('session_id')
+        assert conf.count(f'refresh-labels {session} &&') == 2
         assert 'bind r run-shell -b' in conf
-        assert 'turn-refresh #{q:session_id} >/dev/null' in conf
-        assert 'turn-refresh #{q:session_id} --bust-cache' in conf
-        assert 'hive tmux pairs #{q:session_id};' in conf
-        assert conf.count('#{session_id}') == 0
-        assert conf.count('#{session_name}') == 1  # the status-left badge
+        assert f'turn-refresh {session} >/dev/null' in conf
+        assert f'turn-refresh {session} --bust-cache' in conf
+        assert f'hive tmux pairs {session};' in conf
+        assert conf.count('#{session_name}') == 2  # the badge, status-context
         assert conf.count('#{q:session_name}') == 1  # status-context
+
+    def test_every_value_the_shell_sees_is_one_shell_word(self, fake_hive):
+        # The hooks, the bindings and status-right's `#()` run their command
+        # lines through the shell once tmux expands them. A `"#{…}"` there
+        # would run a `$(…)` or backquotes in a directory or session name
+        # (#73), so every tmux value goes in through _tmux_shell_word.
+        conf = hive._generate_tmux_config(fake_hive, hive._SHELL_PALETTE[0])
+        commands = []
+        for line in conf.splitlines():
+            if line.startswith(('set-hook ', 'bind ')):
+                commands.append(line)
+            elif line.startswith('set status-right '):
+                commands.append(line[line.index('#('):])
+        assert len(commands) == 14  # 3 hooks, 10 bindings, status-context
+        word = re.compile(r'#\{\?#\{==:#\{([\w@]+)\},\},"",#\{q:\1\}\}')
+        new_pane_path = hive._TMUX_NEW_PANE_PATH_ARG
+        for command in commands:
+            plain = command.replace('\\"', '"').replace(new_pane_path, '')
+            assert '#{' not in word.sub('', plain), command
 
     def test_window_selection_refreshes_turn_state_without_pane_polling(
             self, fake_hive):
         conf = hive._generate_tmux_config(fake_hive, hive._SHELL_PALETTE[0])
         hooks = {line.split(' ', 2)[1]: line for line in conf.splitlines()
                  if line.startswith('set-hook after-')}
-        assert ('turn-refresh #{q:session_id} --if-idle'
+        assert (hive._tmux_quoted(
+                    f'turn-refresh {hive._TMUX_SESSION_ARG} --if-idle')
                 in hooks['after-select-window'])
         assert 'turn-refresh' not in hooks['after-select-pane']
         assert 'turn-refresh' not in hooks['after-new-window']
@@ -198,8 +219,9 @@ class TestGenerateTmuxConfig:
         conf = hive._generate_tmux_config(fake_hive, hive._SHELL_PALETTE[0])
         hooks = {line.split(' ', 2)[1]: line for line in conf.splitlines()
                  if line.startswith('set-hook after-')}
-        assert (f'label-window \\"{hive._TMUX_NEW_PANE_PATH}\\" '
-                '\\"#{window_id}\\"' in hooks['after-new-window'])
+        window = hive._tmux_shell_word('window_id')
+        assert hooks['after-new-window'].endswith(hive._tmux_quoted(
+            f"label-window {hive._TMUX_NEW_PANE_PATH_ARG} {window}'") + '"')
 
     def test_window_formats_compose_run_and_turn_suffixes(self):
         assert '@hive_run_suffix' in hive._WINDOW_STATUS_FORMAT
@@ -3016,7 +3038,7 @@ class TestStatusBarTmuxProbe:
         assert sourced.returncode == 0, sourced.stderr
         hook = tmux_probe('show-hooks', '-t', 'probe', 'after-select-window',
                           env=probe_env)
-        assert 'turn-refresh #{q:session_id} --if-idle' in hook.stdout
+        assert '#{q:session_id}} --if-idle' in hook.stdout
 
     def test_new_window_hook_applies_compact_format(
             self, fake_hive, tmp_path, tmux_probe):
@@ -3080,14 +3102,19 @@ class TestStatusBarTmuxProbe:
 
 
 @pytest.mark.skipif(shutil.which('tmux') is None, reason='tmux not installed')
-class TestSessionArgTmuxProbe:
-    def test_hooks_and_bindings_hand_hive_the_session_id_intact(
+class TestShellWordTmuxProbe:
+    def test_hooks_and_bindings_hand_hive_their_values_intact(
             self, fake_hive, tmp_path, tmux_probe):
-        # A real tmux runs the generated hook and bindings through the
-        # shell, in a session whose name the shell would expand or split.
-        # A stand-in `hive` records its arguments: it must be given the
-        # session's id as tmux has it (#73), and status-context the name.
-        name = '$work "x" \'y\' $(false) `false`;z'
+        # A real tmux runs the generated hooks and bindings through the
+        # shell, from panes in a directory, and a session, whose names the
+        # shell would split or run (#73). A stand-in `hive` records its
+        # arguments: it must get the session id, the name and the path as
+        # tmux has them, and nothing in a name may run.
+        ran = tmp_path / 'ran'
+        run = '$(touch $PROBE_RAN) `touch $PROBE_RAN`'
+        name = f'$work "x" \'y\' {run};z'
+        where = tmp_path.resolve() / f'{run} "x" \'y\';z'
+        where.mkdir()
         log = tmp_path / 'argv.jsonl'
         probe_home = tmp_path / 'home'
         (probe_home / '.tmux').mkdir(parents=True)
@@ -3105,6 +3132,7 @@ class TestSessionArgTmuxProbe:
             **os.environ,
             'HOME': str(probe_home),
             'PATH': f'{probe_bin}{os.pathsep}{os.environ["PATH"]}',
+            'PROBE_RAN': str(ran),
         }
         probe_env.pop('TMUX', None)
         probe_env.pop('TMUX_PANE', None)
@@ -3112,10 +3140,15 @@ class TestSessionArgTmuxProbe:
         def tmux(*argv):
             return tmux_probe(*argv, env=probe_env)
 
+        def pane(target, fmt):
+            return tmux('display-message', '-p', '-t', target,
+                        fmt).stdout.rstrip('\n')
+
         def recorded():
             if not log.exists():
-                return []
-            return [json.loads(line) for line in log.read_text().splitlines()]
+                return set()
+            return {tuple(json.loads(line))
+                    for line in log.read_text().splitlines()}
 
         with patch.object(hive, '_TMUX_DIR', tmp_path / 'hive-tmux'):
             config = hive._write_tmux_config(
@@ -3126,13 +3159,18 @@ class TestSessionArgTmuxProbe:
         # the shell reads that as its first argument, which is unset.
         tmux('new-session', '-d', '-s', 'other')
         sid = tmux('new-session', '-d', '-P', '-F', '#{session_id}',
-                   '-s', 'infra-0',
-                   '-c', str(fake_hive / 'widget-1')).stdout.strip()
+                   '-s', 'infra-0', '-c', str(where),
+                   'sleep 300').stdout.strip()
         assert sid == '$1'
+        # Commands tmux runs see PROBE_RAN, so a name that ran would show.
+        assert tmux('show-environment', '-g', 'PROBE_RAN').stdout == (
+            f'PROBE_RAN={ran}\n')
         tmux('source-file', '-t', sid, str(config))
         tmux('rename-session', '-t', sid, name)
-        assert tmux('display-message', '-p', '-t', sid,
-                    '#{session_name}').stdout.rstrip('\n') == name
+        assert pane(sid, '#{session_name}') == name
+        # Before tmux 3.7 a new pane can report no directory for a moment.
+        assert _wait_until(lambda: pane(f'{sid}:0', '#{pane_current_path}'),
+                           lambda seen: seen == str(where)) == str(where)
 
         # backtick + R and backtick + p, as their keys run them. backtick
         # + r passes the session the same way, after reloading the hive's
@@ -3140,28 +3178,36 @@ class TestSessionArgTmuxProbe:
         for key in ('R', 'p'):
             bind = next(line for line in lines
                         if line.startswith(f'bind {key} run-shell '))
-            tmux('run-shell', '-t', f'{sid}:',
+            tmux('run-shell', '-t', f'{sid}:0',
                  bind[bind.index("'") + 1:bind.rindex("'")])
         # status-right's `#()` command: tmux expands it like run-shell's.
         status = next(line for line in lines
                       if line.startswith('set status-right '))
         command = status[status.index('#(') + 2:status.index(')%H')]
-        tmux('run-shell', '-t', f'{sid}:', command.replace('\\"', '"'))
-        # The after-select-window hook, which runs in the background.
-        tmux('new-window', '-d', '-t', f'{sid}:')
-        tmux('select-window', '-t', f'{sid}:1')
-        calls = _wait_until(
-            recorded, lambda seen: any('--if-idle' in c for c in seen))
+        tmux('run-shell', '-t', f'{sid}:0', command.replace('\\"', '"'))
+        # The after-new-window and after-select-window hooks, which run in
+        # the background.
+        window = tmux('new-window', '-d', '-P', '-F', '#{window_id}',
+                      '-t', f'{sid}:', '-c', str(where),
+                      'sleep 300').stdout.strip()
+        assert _wait_until(lambda: pane(window, '#{pane_current_path}'),
+                           lambda seen: seen == str(where)) == str(where)
+        tmux('select-window', '-t', window)
 
-        assert any(c[:3] == ['tmux', 'turn-refresh', sid] and '--if-idle' in c
-                   for c in calls), calls
-        handed = {(verb, c[c.index(verb) + 1]) for c in calls
-                  for verb in ('turn-refresh', 'refresh-labels', 'pairs')
-                  if verb in c}
-        assert handed == {('pairs', sid), ('refresh-labels', sid),
-                          ('turn-refresh', sid)}
-        context = [c for c in calls if c[:2] == ['tmux', 'status-context']]
-        assert [c[4] for c in context] == [name]
+        # No client is attached, so `client_name` and `client_width` are
+        # empty: each still arrives as an argument of its own.
+        expected = {
+            ('tmux', 'turn-refresh', sid, '--bust-cache'),
+            ('tmux', 'refresh-labels', sid),
+            ('tmux', 'popup', '--client', '', '--pane', pane(f'{sid}:0',
+             '#{pane_id}'), '--cwd', str(where), 'hive', 'tmux', 'pairs',
+             sid),
+            ('tmux', 'status-context', str(where), '', name, '1'),
+            ('tmux', 'label-window', str(where), window),
+            ('tmux', 'turn-refresh', sid, '--if-idle'),
+        }
+        assert _wait_until(recorded, lambda seen: expected <= seen) == expected
+        assert not ran.exists()
 
 
 @pytest.mark.skipif(shutil.which('tmux') is None, reason='tmux not installed')
