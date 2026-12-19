@@ -42,9 +42,17 @@ jobs:
 
   bootstrap-rhel9:
     runs-on: ubuntu-latest
+    # A normal run takes under a minute; this bounds any stall the dnf
+    # setting below does not catch.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+      # dnf drops a mirror only when it sends under minrate (default 1000
+      # bytes/s) for 30 s, so a mirror trickling a few KB/s held single
+      # installs for 6-12 minutes (#70).  At 100 KiB/s a slow mirror is
+      # dropped after 30 s and dnf moves on to the next one.  This is the
+      # throwaway container's dnf.conf; a real host keeps its own.
       - name: Bootstrap, link, and smoke test in an AlmaLinux 9 container
         run: |
           docker run --rm -v "$PWD:/repo" -w /repo almalinux:9 bash -c \
-            'setup/bootstrap-linux.sh --dry-run && setup/bootstrap-linux.sh && ./setup.sh && tests/smoke/bootstrap-linux.sh'
+            'printf "\nminrate=102400\n" >> /etc/dnf/dnf.conf && setup/bootstrap-linux.sh --dry-run && setup/bootstrap-linux.sh && ./setup.sh && tests/smoke/bootstrap-linux.sh'
