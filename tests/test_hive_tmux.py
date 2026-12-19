@@ -180,8 +180,11 @@ class TestGenerateTmuxConfig:
         assert f'turn-refresh {session} >/dev/null' in conf
         assert f'turn-refresh {session} --bust-cache' in conf
         assert f'hive tmux pairs {session};' in conf
-        assert (f'#(hive tmux status-context {session} #{{client_width}})'
-                in conf)
+        # The pane's id changes the `#()` text with the window, so tmux
+        # reruns it at once on a switch; the width can be empty, so it goes
+        # last.
+        assert (f'#(hive tmux status-context {session} #{{pane_id}}'
+                ' #{client_width})' in conf)
 
     def test_shell_command_lines_carry_only_ids_and_numbers(self, fake_hive):
         # The hooks, the bindings and status-right's `#()` run their command
@@ -1817,20 +1820,31 @@ class TestCmdTmuxDispatch:
             hive.cmd_tmux(args)
         fn.assert_called_once_with('/x', '80', 'infra-0', '8')
 
-    @pytest.mark.parametrize(('values', 'width'),
-                             [(['$3', '80'], '80'), (['$3'], '')])
-    def test_status_context_reads_the_rest_from_tmux(self, values, width):
-        # status-right passes only the session's id and the client's width,
-        # which is empty when no client asks (#73).
+    @pytest.mark.parametrize(('values', 'pane', 'width'), [
+        (['$3', '%5', '80'], '%5', '80'),
+        (['$3', '%5'], '%5', ''),
+        # A config written before the pane's id was passed.
+        (['$3', '80'], '$3', '80'),
+        (['$3'], '$3', ''),
+    ])
+    def test_status_context_reads_the_rest_from_tmux(self, values, pane,
+                                                      width):
+        # status-right passes only the session's and the pane's ids and the
+        # client's width, which is empty when no client asks (#73).
         args = self._args(tmux_action='status-context', values=values)
-        shown = {'#{session_name}': '$work "x"',
-                 '#{session_windows}\t#{pane_current_path}':
-                     '8\t/x\ny\tz/{a,b}'}
+        shown = {'#{session_windows}\t#{session_name}': '8\t$work "x"',
+                 '#{pane_current_path}': '/x\ny\tz/{a,b}'}
+        read = []
+
+        def value(target, fmt):
+            read.append((target, fmt))
+            return shown[fmt]
+
         with patch.object(hive, '_tmux_status_context') as fn, \
-             patch.object(hive, '_tmux_value',
-                          side_effect=lambda t, f: shown[f]) as value:
+             patch.object(hive, '_tmux_value', side_effect=value):
             hive.cmd_tmux(args)
-        assert {c.args[0] for c in value.call_args_list} == {'$3'}
+        assert set(read) == {(pane, '#{pane_current_path}'),
+                             ('$3', '#{session_windows}\t#{session_name}')}
         fn.assert_called_once_with('/x\ny\tz/{a,b}', width, '$work "x"',
                                    '8')
 
@@ -2059,8 +2073,15 @@ class FakeTmux:
 
     def run(self, cmd, **kw):
         assert cmd[0] == 'tmux', cmd
+        utf8 = cmd[1] == '-u'
+        if utf8:
+            cmd = ['tmux', *cmd[2:]]
         self.calls.append(cmd)
         verb = cmd[1]
+        # Without `-u`, tmux prints a tab as `_` for a client it takes for
+        # non-UTF-8, which breaks these tab-separated lists.
+        if verb == 'list-sessions' or cmd[1:3] == ['list-windows', '-a']:
+            assert utf8, f'listed without -u: {cmd}'
         if verb == 'list-sessions':
             if self.list_error:
                 return self._done(1, stderr=self.list_error)
@@ -3005,7 +3026,7 @@ class TestTmuxKillProbe:
             tmux_probe('new-session', '-d', '-s', name, *env, 'sleep 300')
 
         def listed():
-            out = tmux_probe('list-sessions', '-F',
+            out = tmux_probe('-u', 'list-sessions', '-F',
                              '#{session_id}\t#{session_name}').stdout
             return sorted(tuple(line.split('\t')) for line in out.splitlines())
 
@@ -3285,7 +3306,7 @@ class TestIdsOnlyTmuxProbe:
             ('tmux', 'refresh-labels', sid),
             ('tmux', 'popup', '--client=', f'--pane={pane}',
              'hive', 'tmux', 'pairs', sid),
-            ('tmux', 'status-context', sid),
+            ('tmux', 'status-context', sid, pane),
             ('tmux', 'label-window', '--new', window),
             ('tmux', 'label-window', window),
             ('tmux', 'turn-refresh', sid, '--if-idle'),
@@ -3302,7 +3323,7 @@ class TestIdsOnlyTmuxProbe:
                 window_id=window, new=True))
         label.assert_called_once_with(str(where), window)
         with patch.object(hive, '_tmux_status_context') as context:
-            hive._tmux_session_status_context(sid, '80')
+            hive._tmux_session_status_context(sid, pane, '80')
         context.assert_called_once_with(str(where), '80', name, '2')
         assert not ran.exists()
 
@@ -3802,7 +3823,7 @@ class TestTmuxRestyle:
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
             m = MagicMock()
-            if cmd[:2] == ['tmux', 'list-sessions']:
+            if cmd[:3] == ['tmux', '-u', 'list-sessions']:
                 # `1` and `$work` are hive sessions renamed to names that
                 # tmux would read as a window index and a session id.
                 m.stdout, m.returncode = (
@@ -3853,7 +3874,7 @@ class TestTmuxRestyle:
 
         def fake_run(cmd, **kwargs):
             m = MagicMock()
-            if cmd[:2] == ['tmux', 'list-sessions']:
+            if cmd[:3] == ['tmux', '-u', 'list-sessions']:
                 # Two sessions of the same hive share one config file.
                 m.stdout, m.returncode = '$0\tinfra-0\n$1\tinfra-1\n', 0
             elif cmd[:2] == ['tmux', 'show-environment']:

@@ -4015,7 +4015,8 @@ def _tmux_sessions() -> list[tuple[str, str]]:
     """
     try:
         r = subprocess.run(
-            ['tmux', 'list-sessions', '-F', '#{session_id}\t#{session_name}'],
+            ['tmux', '-u', 'list-sessions', '-F',
+             '#{session_id}\t#{session_name}'],
             capture_output=True, text=True,
         )
     except FileNotFoundError:
@@ -4023,6 +4024,8 @@ def _tmux_sessions() -> list[tuple[str, str]]:
     if r.returncode != 0:
         return []
     # The name goes last: it can hold spaces, though never a tab or newline.
+    # `-u`: for a client it takes for non-UTF-8, tmux would print the tab
+    # as `_` (see _tmux_value).
     return [(sid, session) for sid, _, session
             in (line.partition('\t') for line in r.stdout.splitlines())]
 
@@ -4223,7 +4226,10 @@ def _generate_tmux_config(hive: Path, color: dict) -> str:
         'set status-right-length 60',
         'set status-right "'
         '#{?@hive_turn_pair_line, #{@hive_turn_pair_line},}'
-        f' #(hive tmux status-context {session} #{{client_width}})'
+        # The pane's id makes the command's text change with the window,
+        # which is what makes tmux rerun it at once on a switch.
+        f' #(hive tmux status-context {session} #{{pane_id}}'
+        ' #{client_width})'
         '%H:%M PT "',
         '',
         '# Window naming',
@@ -4425,19 +4431,20 @@ def _branch_field_width(client_width: str, session_name: str,
     return 0
 
 
-def _tmux_session_status_context(session: str,
+def _tmux_session_status_context(session: str, pane: str | None,
                                  client_width: str = '') -> None:
-    """status-context for session `session`, an id, as status-right runs it.
+    """status-context for session `session` and its pane `pane`, by id.
 
-    status-right passes only the id and the client's width (see
+    status-right passes only the ids and the client's width (see
     _generate_tmux_config); the rest is read from tmux. `client_width` is
-    empty when no client asks.
+    empty when no client asks. Without `pane`, from a config that passed
+    none, the session's active pane is read.
     """
-    name = _tmux_value(session, '#{session_name}')
-    rest = _tmux_value(session, '#{session_windows}\t#{pane_current_path}')
-    if name is None or rest is None:
+    rest = _tmux_value(session, '#{session_windows}\t#{session_name}')
+    pane_path = _tmux_value(pane or session, '#{pane_current_path}')
+    if rest is None or pane_path is None:
         return
-    window_count, _, pane_path = rest.partition('\t')
+    window_count, _, name = rest.partition('\t')
     _tmux_status_context(pane_path, client_width, name, window_count)
 
 
@@ -6196,12 +6203,17 @@ def cmd_tmux(args: argparse.Namespace) -> None:
             sys.exit(1)
         return
     if action == 'status-context':
-        if len(args.values) == 4:
+        values = args.values
+        if len(values) == 4:
             # A config written before #73: PANE_PATH CLIENT_WIDTH
             # SESSION_NAME WINDOW_COUNT.
-            _tmux_status_context(*args.values)
-        elif len(args.values) <= 2:
-            _tmux_session_status_context(*args.values)
+            _tmux_status_context(*values)
+        elif len(values) in (2, 3) and values[1].startswith('%'):
+            # SESSION_ID PANE_ID [CLIENT_WIDTH]
+            _tmux_session_status_context(*values)
+        elif len(values) <= 2:
+            # SESSION_ID [CLIENT_WIDTH], from a config without the pane.
+            _tmux_session_status_context(values[0], None, *values[1:])
         return
     if action == 'git-sync':
         _tmux_git_sync(args.pane_path)
@@ -6526,7 +6538,7 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
     name = _short_name(hive)
     root = hive.resolve()
     r = subprocess.run(
-        ['tmux', 'list-sessions', '-F',
+        ['tmux', '-u', 'list-sessions', '-F',
          '#{session_id}\t#{session_attached}\t#{session_name}'],
         capture_output=True, text=True)
     if r.returncode != 0:
@@ -6573,7 +6585,8 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
         return True
 
     r = subprocess.run(
-        ['tmux', 'list-windows', '-a', '-F', '#{session_id}\t#{window_id}'],
+        ['tmux', '-u', 'list-windows', '-a', '-F',
+         '#{session_id}\t#{window_id}'],
         capture_output=True, text=True)
     if r.returncode != 0:
         print(f'{CROSS()} Could not list tmux windows: {r.stderr.strip()}',
@@ -7020,8 +7033,8 @@ def main():
     tmux_role.add_argument(
         'role', choices=('implementer', 'reviewer', 'clear'))
     tmux_context = tmux_sub.add_parser('status-context')
-    # SESSION_ID [CLIENT_WIDTH]; a config written before #73 passes
-    # PANE_PATH CLIENT_WIDTH SESSION_NAME WINDOW_COUNT.
+    # SESSION_ID PANE_ID [CLIENT_WIDTH]; older configs pass SESSION_ID
+    # [CLIENT_WIDTH], or PANE_PATH CLIENT_WIDTH SESSION_NAME WINDOW_COUNT.
     tmux_context.add_argument('values', nargs='+')
     tmux_gitsync = tmux_sub.add_parser('git-sync')
     tmux_gitsync.add_argument('pane_path')
