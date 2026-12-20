@@ -882,7 +882,7 @@ args = sys.argv[1:]
 if args == ['-u', 'list-sessions', '-F',
             '#{{session_id}}\t#{{session_name}}']:
     print('$0\t$busy')
-elif args[:1] == ['show-environment'] and args[2] == '$0':
+elif args[:2] == ['-u', 'show-environment'] and args[3] == '$0':
     print('HIVE_ROOT=' + os.environ['FAKE_HIVE_ROOT'])
 else:
     sys.exit(1)

@@ -410,6 +410,13 @@ class TestTmuxStatusContext:
         git_out.assert_not_called()
 
 
+def _tmux_listing(cmd, rows):
+    """What tmux prints for `rows` under the `-F` format in `cmd`."""
+    fmt = cmd[cmd.index('-F') + 1]
+    mark = fmt[fmt.rindex('<hive-'):]
+    return ''.join(mark.join(row) + mark + '\n' for row in rows)
+
+
 def _git_out_for_branch(branch):
     """Build a fake _git_out that reports a given current branch."""
     def fake(args, cwd=None):
@@ -583,19 +590,22 @@ class TestLabelWindow:
 
 
 class TestRefreshLabels:
-    def test_refreshes_every_window_without_parsing_paths_on_spaces(self):
-        listed = MagicMock(
-            returncode=0,
-            stdout='@1\t/tmp/hive/widget-1\n'
-                   '@2\t/tmp/hive with spaces/widget-2\n')
-        with patch.object(hive.subprocess, 'run', return_value=listed), \
+    def test_refreshes_every_window_whatever_its_path_holds(self):
+        odd = '/tmp/hive with spaces/a\tb\nc/widget-2'
+
+        def listed(cmd, **kw):
+            assert cmd[:2] == ['tmux', '-u'], cmd
+            return MagicMock(returncode=0, stdout=_tmux_listing(
+                cmd, [['@1', '/tmp/hive/widget-1'], ['@2', odd]]))
+
+        with patch.object(hive.subprocess, 'run', side_effect=listed), \
              patch.object(hive, '_tmux_label_window') as label:
             refreshed = hive._tmux_refresh_labels('$1')
 
         assert refreshed is True
         label.assert_has_calls([
             call('/tmp/hive/widget-1', '@1'),
-            call('/tmp/hive with spaces/widget-2', '@2'),
+            call(odd, '@2'),
         ])
 
     def test_failed_list_is_reported(self):
@@ -801,7 +811,7 @@ class TestTurnRoles:
         # The turn refresh targets the session by the id tmux reported, so
         # a session named `$work` is refreshed too (#73).
         assert run.call_args_list[0].args[0] == [
-            'tmux', 'display-message', '-p',
+            'tmux', '-u', 'display-message', '-p',
             '#{session_id}\t#{window_id}\t#{pane_current_path}']
         refresh.assert_called_once_with('$3', print_line=False)
 
@@ -1413,13 +1423,16 @@ class TestTurnBatonRule:
 
 class TestTurnProducerBoundary:
     def test_collects_existing_turn_outputs_for_delta_writes(self):
-        row = '\t'.join((
+        row = [
             '@1', '1', '%1', '10', 'ttys001', '/workspace', 'node', '100',
             'reviewer binding', 'Codex', '▶', 'reviewer', 'declared',
-            '2:re-review'))
-        listed = subprocess.CompletedProcess(
-            [], 0, stdout=f'{row}\n', stderr='')
-        with patch.object(hive.subprocess, 'run', return_value=listed):
+            '2:re-review']
+
+        def listed(cmd, **kw):
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=_tmux_listing(cmd, [row]), stderr='')
+
+        with patch.object(hive.subprocess, 'run', side_effect=listed):
             windows = hive._collect_turn_windows('hive-0')
         assert windows is not None
         assert len(windows) == 1
@@ -1594,7 +1607,7 @@ class TestTurnProducerBoundary:
                 hive.subprocess, 'run', return_value=shown) as run:
             hive._set_turn_session_line('$3', '1⇄2 #7 ▶2')
         run.assert_called_once_with(
-            ['tmux', 'show-option', '-t', '$3', '-v',
+            ['tmux', '-u', 'show-option', '-t', '$3', '-v',
              '@hive_turn_pair_line'], capture_output=True, text=True)
 
     def test_changed_pair_line_updates_session_option(self):
@@ -2080,7 +2093,7 @@ class FakeTmux:
         verb = cmd[1]
         # Without `-u`, tmux prints a tab as `_` for a client it takes for
         # non-UTF-8, which breaks these tab-separated lists.
-        if verb == 'list-sessions' or cmd[1:3] == ['list-windows', '-a']:
+        if verb in ('list-sessions', 'list-windows'):
             assert utf8, f'listed without -u: {cmd}'
         if verb == 'list-sessions':
             if self.list_error:
@@ -2110,8 +2123,8 @@ class FakeTmux:
         if verb == 'list-windows':
             if '-a' not in cmd:
                 name = self._session(cmd)
-                return self._done(stdout=''.join(
-                    f'{pane}\n' for pane in self.panes.get(name, [])))
+                return self._done(stdout=_tmux_listing(
+                    cmd, [[pane] for pane in self.panes.get(name, [])]))
             if self.windows_error:
                 return self._done(1, stderr=self.windows_error)
             assert cmd[cmd.index('-F') + 1] == (
@@ -3828,7 +3841,7 @@ class TestTmuxRestyle:
                 # tmux would read as a window index and a session id.
                 m.stdout, m.returncode = (
                     '$0\tinfra-0\n$1\t1\n$2\tplain\n$3\t$work\n', 0)
-            elif cmd[:2] == ['tmux', 'show-environment']:
+            elif cmd[:3] == ['tmux', '-u', 'show-environment']:
                 session = cmd[cmd.index('-t') + 1]
                 if session in ('$0', '$1', '$3'):
                     m.stdout, m.returncode = f'HIVE_ROOT={hive_root}\n', 0
@@ -3877,7 +3890,7 @@ class TestTmuxRestyle:
             if cmd[:3] == ['tmux', '-u', 'list-sessions']:
                 # Two sessions of the same hive share one config file.
                 m.stdout, m.returncode = '$0\tinfra-0\n$1\tinfra-1\n', 0
-            elif cmd[:2] == ['tmux', 'show-environment']:
+            elif cmd[:3] == ['tmux', '-u', 'show-environment']:
                 m.stdout, m.returncode = f'HIVE_ROOT={hive_root}\n', 0
             else:
                 m.stdout, m.returncode = '', 0
