@@ -4082,7 +4082,7 @@ def _tmux_session(target: str | None = None) -> tuple[str, str] | None:
     where = [] if target is None else ['-t', target]
     try:
         r = subprocess.run(
-            ['tmux', 'display-message', '-p', *where,
+            ['tmux', '-u', 'display-message', '-p', *where,
              '#{session_id}\t#{session_name}'],
             capture_output=True, text=True,
         )
@@ -4115,6 +4115,43 @@ def _tmux_value(target: str, fmt: str) -> str | None:
     return os.fsdecode(r.stdout.removesuffix(b'\n'))
 
 
+def _tmux_rows(command: list[str], fields: list[str],
+               timeout: float | None = None) -> list[list[str]] | None:
+    """Run a tmux list command; return each row's values for `fields`.
+
+    A directory's name can hold a tab or a newline, so the rows and their
+    values are split on a marker made new for each call, never on newlines
+    or tabs. `-u` keeps them as tmux has them (see _tmux_value). None if
+    tmux cannot be run, fails, or prints a row it did not finish.
+    """
+    mark = f'<hive-{os.urandom(8).hex()}>'
+    try:
+        r = subprocess.run(
+            ['tmux', '-u', *command, '-F', mark.join(fields) + mark],
+            capture_output=True, encoding='utf-8', errors='surrogateescape',
+            timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    *rows, rest = r.stdout.split(mark + '\n')
+    values = [row.split(mark) for row in rows]
+    if rest or any(len(row) != len(fields) for row in values):
+        return None
+    return values
+
+
+def _tmux_literal(text: str) -> str:
+    """Return `text` as an argument tmux expands as a format, kept literal.
+
+    `new-session -s`, `new-window -c`, `rename-window` and
+    `display-message` expand `#{…}` in their argument, so a directory or
+    branch named with one would open or show something else: a doubled
+    `#` is one literal `#`.
+    """
+    return text.replace('#', '##')
+
+
 def _windows_in_session(session: str) -> list[str]:
     """Return the pane paths of every window in session `session` (its id).
 
@@ -4122,17 +4159,8 @@ def _windows_in_session(session: str) -> list[str]:
     directory it was opened in, so the workspace picker never takes that
     window's workspace for a free one (see _TMUX_PANE_PATH).
     """
-    try:
-        r = subprocess.run(
-            ['tmux', 'list-windows', '-t', session,
-             '-F', _TMUX_PANE_PATH],
-            capture_output=True, text=True,
-        )
-    except FileNotFoundError:
-        return []
-    if r.returncode != 0:
-        return []
-    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+    rows = _tmux_rows(['list-windows', '-t', session], [_TMUX_PANE_PATH])
+    return [path for path, in rows or [] if path.strip()]
 
 
 def _discover_workspaces(hive: Path) -> list[Path]:
@@ -4341,7 +4369,8 @@ def _write_tmux_config(hive: Path, color: dict) -> Path:
     """Write the generated tmux config to /tmp/hive-tmux/<name>.conf."""
     _TMUX_DIR.mkdir(parents=True, exist_ok=True)
     config_path = _TMUX_DIR / f'{_short_name(hive)}.conf'
-    config_path.write_text(_generate_tmux_config(hive, color))
+    config_path.write_text(_generate_tmux_config(hive, color),
+                           encoding='utf-8')
     return config_path
 
 
@@ -5195,27 +5224,18 @@ def _collect_turn_windows(session: str) -> list[_TurnWindow] | None:
     `session` is the session's id, as every turn helper takes it (see
     _tmux_sessions).
     """
-    fmt = '\t'.join((
+    rows = _tmux_rows(['list-windows', '-t', session], [
         '#{window_id}', '#{window_index}', '#{pane_id}', '#{pane_pid}',
         '#{pane_tty}', '#{pane_current_path}', '#{pane_current_command}',
         '#{window_activity}', '#{@hive_turn_role_declared}', '#{pane_title}',
         '#{@hive_turn_suffix}', '#{@hive_turn_role}',
         '#{@hive_turn_role_source}', '#{@hive_turn_target}',
-    ))
-    try:
-        result = subprocess.run(
-            ['tmux', 'list-windows', '-t', session, '-F', fmt],
-            capture_output=True, text=True, timeout=1.0)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
+    ], timeout=1.0)
+    if rows is None:
         return None
     windows = []
     try:
-        for line in result.stdout.splitlines():
-            fields = line.split('\t', 13)
-            if len(fields) != 14:
-                raise ValueError('short tmux row')
+        for fields in rows:
             windows.append(_TurnWindow(
                 window_id=fields[0],
                 index=int(fields[1]),
@@ -5557,7 +5577,8 @@ def _set_turn_session_line(session: str, line: str) -> None:
     the session is called (`1`, `$work`).
     """
     current = subprocess.run(
-        ['tmux', 'show-option', '-t', session, '-v', '@hive_turn_pair_line'],
+        ['tmux', '-u', 'show-option', '-t', session, '-v',
+         '@hive_turn_pair_line'],
         capture_output=True, text=True)
     current_line = current.stdout.rstrip('\n') if current.returncode == 0 else None
     if current_line == line:
@@ -5746,7 +5767,7 @@ def _tmux_role(role: str) -> bool:
     """Declare or clear the current window's turn role."""
     try:
         result = subprocess.run(
-            ['tmux', 'display-message', '-p',
+            ['tmux', '-u', 'display-message', '-p',
              '#{session_id}\t#{window_id}\t#{pane_current_path}'],
             capture_output=True, text=True, timeout=1.0)
     except (OSError, subprocess.TimeoutExpired):
@@ -6078,7 +6099,8 @@ def _tmux_label_window(pane_path: str, window_id: str) -> None:
     if not toplevel:
         # Not a git repo — fall back to the directory basename.
         _set_tmux_window_status(window_id, '')
-        subprocess.run(['tmux', 'rename-window', '-t', window_id, pane.name],
+        subprocess.run(['tmux', 'rename-window', '-t', window_id,
+                        _tmux_literal(pane.name)],
                        capture_output=True)
         return
     workspace = Path(toplevel)
@@ -6110,7 +6132,8 @@ def _tmux_label_window(pane_path: str, window_id: str) -> None:
     suffix = _run_state_label_suffix(workspace)
     label = f'{data["label"]} {suffix}' if suffix else data['label']
     _set_tmux_window_status(window_id, suffix)
-    subprocess.run(['tmux', 'rename-window', '-t', window_id, label],
+    subprocess.run(['tmux', 'rename-window', '-t', window_id,
+                    _tmux_literal(label)],
                    capture_output=True)
 
     # Refresh the per-workspace PR cache the prompt segments consume.
@@ -6152,16 +6175,11 @@ def _tmux_refresh_labels(session: str) -> bool:
     """
     if not session:
         return False
-    r = subprocess.run(
-        ['tmux', 'list-windows', '-t', session,
-         '-F', f'#{{window_id}}\t{_TMUX_PANE_PATH}'],
-        capture_output=True, text=True)
-    if r.returncode != 0:
+    rows = _tmux_rows(['list-windows', '-t', session],
+                      ['#{window_id}', _TMUX_PANE_PATH])
+    if rows is None:
         return False
-    for line in r.stdout.splitlines():
-        if '\t' not in line:
-            continue
-        window_id, pane_path = line.split('\t', 1)
+    for window_id, pane_path in rows:
         _tmux_label_window(pane_path, window_id)
     return True
 
@@ -6352,7 +6370,7 @@ def _tmux_restyle() -> None:
     # By id, so a session is found whatever it is called (`1`, `$work`).
     for session, _ in _tmux_sessions():
         env = subprocess.run(
-            ['tmux', 'show-environment', '-t', session, 'HIVE_ROOT'],
+            ['tmux', '-u', 'show-environment', '-t', session, 'HIVE_ROOT'],
             capture_output=True, text=True)
         if env.returncode != 0 or '=' not in env.stdout:
             continue
@@ -6388,8 +6406,7 @@ def _refuse_new_window(name: str, current: str | None,
     message = f'hive {name}: no new window: {why}.'
     print(f'{CROSS()} {message}', file=sys.stderr)
     if os.environ.get('TMUX'):
-        # display-message expands formats: keep a literal '#' literal.
-        subprocess.run(['tmux', 'display-message', message.replace('#', '##')],
+        subprocess.run(['tmux', 'display-message', _tmux_literal(message)],
                        capture_output=True)
 
 
@@ -6428,7 +6445,8 @@ def _tmux_start(hive: Path, color: dict, new_window: bool) -> bool:
         # Every workspace already windowed: open one in the hive root.
         ws = next((w for w in workspaces if w not in used), None)
         opened = subprocess.run(['tmux', 'new-window', '-t', f'{current}:',
-                                 '-c', str(ws or hive), *_env(ws)])
+                                 '-c', _tmux_literal(str(ws or hive)),
+                                 *_env(ws)])
         return opened.returncode == 0
 
     if in_hive:
@@ -6451,11 +6469,12 @@ def _tmux_start(hive: Path, color: dict, new_window: bool) -> bool:
     if members:
         # Join the existing group — windows are shared, so don't recreate them.
         made = subprocess.run([*new_session, '-t', members[0][0],
-                               '-s', session_name],
+                               '-s', _tmux_literal(session_name)],
                               stdout=subprocess.PIPE, text=True)
     else:
-        made = subprocess.run([*new_session, '-s', session_name,
-                               '-c', start_dir, *_env(first_ws)],
+        made = subprocess.run([*new_session, '-s', _tmux_literal(session_name),
+                               '-c', _tmux_literal(start_dir),
+                               *_env(first_ws)],
                               stdout=subprocess.PIPE, text=True)
     session = made.stdout.strip()
     if made.returncode != 0 or not session:
@@ -6465,7 +6484,7 @@ def _tmux_start(hive: Path, color: dict, new_window: bool) -> bool:
     if not members:
         for ws in workspaces[1:]:
             subprocess.run(['tmux', 'new-window', '-t', f'{session}:',
-                            '-c', str(ws), *_env(ws)])
+                            '-c', _tmux_literal(str(ws)), *_env(ws)])
 
     subprocess.run(['tmux', 'source-file', '-t', session, str(config_path)])
 
@@ -6499,7 +6518,7 @@ def _tmux_session_hive_root(target: str) -> tuple[str, Path | None]:
       'error'  tmux could not answer, so nothing is known about it.
     """
     r = subprocess.run(
-        ['tmux', 'show-environment', '-t', target, 'HIVE_ROOT'],
+        ['tmux', '-u', 'show-environment', '-t', target, 'HIVE_ROOT'],
         capture_output=True, text=True)
     if r.returncode != 0:
         return ('unset' if 'unknown variable' in r.stderr else 'error', None)
