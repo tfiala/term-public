@@ -4,9 +4,9 @@
 # never in a vendored copy.
 """hive-ci-popup.py - Compact CI status across all repos in a hive.
 
-Queries Forgejo API for recent workflow runs across all repos in a hive
-and displays a compact summary grouped by repo. Bound to Alt+B in the
-hive shell prompt overlay; can also be invoked directly.
+Queries recent workflow runs across all repos in a hive and displays a
+compact summary grouped by repo. Bound to backtick+b in hive tmux
+sessions; can also be invoked directly.
 
 Usage:
   hive-ci-popup [--hive-root PATH] [--width N] [--height-file PATH]
@@ -16,9 +16,11 @@ Options:
   --width N           Terminal width (defaults to $COLUMNS or 80)
   --height-file PATH  Write output line count to a file (rendering size hint)
 
-The script discovers Forgejo repos by reading git remotes from each workspace
-in the hive, deduplicates by owner/repo identity, queries CI runs for each
-unique repo, and groups output by repo name.
+The script discovers repos by reading git remotes from each workspace in
+the hive, deduplicates by owner/repo identity, queries CI runs via the
+Forgejo API (for Forgejo remotes) or a gh-compatible forge CLI (for GitHub
+remotes and hosts configured under git config `forge-host.<host>`), and
+groups output by repo name.
 """
 from __future__ import annotations
 
@@ -228,14 +230,15 @@ def _parse_forgejo_remote(url: str) -> tuple[str, str, str] | None:
     return base, owner, repo
 
 
-def _discover_repos(hive: Path) -> list[tuple[str, str, str]]:
-    """Discover unique Forgejo repos in the hive.
+def _discover_repo_targets(hive: Path) -> list[tuple[Path, str, str, str, str]]:
+    """Discover unique repos in the hive with their workspace and raw origin.
 
-    Returns list of (base_url, owner, repo) tuples, deduplicated by identity.
+    Returns list of (workspace, raw_origin, base_url, owner, repo) tuples,
+    deduplicated by (owner, repo) identity.
     """
     workspaces = _discover_workspaces(hive)
     seen = set()
-    repos = []
+    targets = []
 
     for ws in workspaces:
         origin = _git('remote', 'get-url', 'origin', cwd=ws)
@@ -251,9 +254,231 @@ def _discover_repos(hive: Path) -> list[tuple[str, str, str]]:
         if identity in seen:
             continue
         seen.add(identity)
-        repos.append((base_url, owner, repo))
+        targets.append((ws, origin, base_url, owner, repo))
 
-    return repos
+    return targets
+
+
+def _discover_repos(hive: Path) -> list[tuple[str, str, str]]:
+    """Discover unique remote repos in the hive.
+
+    Returns list of (base_url, owner, repo) tuples, deduplicated by identity.
+    """
+    return [(base_url, owner, repo)
+            for _ws, _origin, base_url, owner, repo
+            in _discover_repo_targets(hive)]
+
+
+# --- Forge CLI selection ------------------------------------------------------
+
+_GITHUB_HOSTS = frozenset({'github.com', 'ssh.github.com'})
+_FORGE_DIALECTS = frozenset({'gh', 'fj'})
+_GH_ORG_TIMEOUT = 5.0
+_SSH_RESOLVE_TIMEOUT = 1.0
+_CLI_TIMEOUT = 15.0
+_CLI_PR_TIMEOUT = 8.0
+
+_FORGE_CLI_LOCK = threading.Lock()
+_gh_org_config: tuple[dict[str, str], str | None] | None = None
+_forge_host_config: tuple[dict[str, dict[str, str]], str | None] | None = None
+_ssh_hostnames: dict[str, tuple[str, str | None]] = {}
+_ssh_host_locks: dict[str, threading.Lock] = {}
+
+
+class _ForgeCliError(Exception):
+    """A forge lookup cannot choose its program; the message says why."""
+
+
+def _first_line(text: str) -> str:
+    return next((line.strip() for line in text.splitlines() if line.strip()),
+                '')
+
+
+def _parse_gh_org_commands(raw: str) -> dict[str, str]:
+    commands: dict[str, str] = {}
+    for entry in raw.split('\0'):
+        key, _newline, value = entry.partition('\n')
+        if not key.startswith('gh-org.'):
+            continue
+        owner, _dot, variable = key[len('gh-org.'):].rpartition('.')
+        value = value.strip()
+        if owner and variable == 'command' and value:
+            commands[owner.lower()] = value
+    return commands
+
+
+def _read_gh_org_config() -> tuple[dict[str, str], str | None]:
+    try:
+        result = subprocess.run(
+            ['git', 'config', '--global', '--includes', '-z',
+             '--get-regexp', r'^gh-org\.'],
+            capture_output=True, encoding='utf-8', errors='surrogateescape',
+            timeout=_GH_ORG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {}, 'git config timed out'
+    except OSError as exc:
+        return {}, f'git config: {exc}'
+    if result.returncode == 1:
+        return {}, None
+    if result.returncode != 0:
+        text = '; '.join(line.strip() for line in result.stderr.splitlines()
+                         if line.strip())
+        return {}, text or f'git config exited {result.returncode}'
+    return _parse_gh_org_commands(result.stdout), None
+
+
+def _gh_org_command(owner: str) -> str:
+    global _gh_org_config
+    with _FORGE_CLI_LOCK:
+        if _gh_org_config is None:
+            _gh_org_config = _read_gh_org_config()
+        commands, error = _gh_org_config
+    if error is not None:
+        raise _ForgeCliError(f'gh-org config: {error}')
+    return commands.get(owner.lower(), 'gh')
+
+
+def _parse_forge_host_config(raw: str) -> dict[str, dict[str, str]]:
+    entries: dict[str, dict[str, str]] = {}
+    for entry in raw.split('\0'):
+        key, _newline, value = entry.partition('\n')
+        if not key.startswith('forge-host.'):
+            continue
+        target, _dot, variable = key[len('forge-host.'):].rpartition('.')
+        value = value.strip()
+        if not target or variable not in ('command', 'dialect') or not value:
+            continue
+        if '/' in target:
+            host_part, _slash, owner_part = target.partition('/')
+            if not host_part or not owner_part or '/' in owner_part:
+                continue
+        if variable == 'dialect':
+            value = value.lower()
+        entries.setdefault(target.lower(), {})[variable] = value
+    return entries
+
+
+def _read_forge_host_config() -> tuple[dict[str, dict[str, str]], str | None]:
+    try:
+        result = subprocess.run(
+            ['git', 'config', '--global', '--includes', '-z',
+             '--get-regexp', r'^forge-host\.'],
+            capture_output=True, encoding='utf-8', errors='surrogateescape',
+            timeout=_GH_ORG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {}, 'git config timed out'
+    except OSError as exc:
+        return {}, f'git config: {exc}'
+    if result.returncode == 1:
+        return {}, None
+    if result.returncode != 0:
+        text = '; '.join(line.strip() for line in result.stderr.splitlines()
+                         if line.strip())
+        return {}, text or f'git config exited {result.returncode}'
+    return _parse_forge_host_config(result.stdout), None
+
+
+def _forge_host_cli(hostname: str, owner: str) -> tuple[str, str] | None:
+    global _forge_host_config
+    with _FORGE_CLI_LOCK:
+        if _forge_host_config is None:
+            _forge_host_config = _read_forge_host_config()
+        entries, error = _forge_host_config
+    if error is not None:
+        raise _ForgeCliError(f'forge-host config: {error}')
+    host_key = hostname.lower()
+    owner_key = f'{host_key}/{owner.lower()}' if owner else ''
+    host_entry = entries.get(host_key, {})
+    owner_entry = entries.get(owner_key, {}) if owner_key else {}
+    if not host_entry and not owner_entry:
+        return None
+    if 'dialect' in owner_entry:
+        dialect, dialect_target = owner_entry['dialect'], owner_key
+    elif 'dialect' in host_entry:
+        dialect, dialect_target = host_entry['dialect'], host_key
+    else:
+        dialect, dialect_target = 'gh', host_key
+    if dialect not in _FORGE_DIALECTS:
+        raise _ForgeCliError(
+            f'forge-host config: unsupported dialect {dialect!r} '
+            f'for {dialect_target}')
+    program = owner_entry.get('command') or host_entry.get('command') or dialect
+    return dialect, program
+
+
+def _run_ssh_g(host: str) -> tuple[str, str | None]:
+    unresolved = f'could not resolve SSH host {host}'
+    if host.startswith('-'):
+        return host, f'{unresolved}: it starts with "-"'
+    try:
+        result = subprocess.run(
+            ['ssh', '-G', '--', host], capture_output=True, text=True,
+            errors='replace', stdin=subprocess.DEVNULL,
+            timeout=_SSH_RESOLVE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return host, (f'{unresolved}: ssh -G timed out after '
+                      f'{_SSH_RESOLVE_TIMEOUT:g}s')
+    except OSError as exc:
+        return host, f'{unresolved}: ssh: {exc.strerror or exc}'
+    if result.returncode != 0:
+        detail = (_first_line(result.stderr)
+                  or f'ssh -G exited {result.returncode}')
+        return host, f'{unresolved}: {detail}'
+    for line in result.stdout.splitlines():
+        name, _space, value = line.partition(' ')
+        if name == 'hostname' and value.strip():
+            return value.strip().lower(), None
+    return host, f'{unresolved}: ssh -G printed no hostname'
+
+
+def _ssh_hostname(host: str) -> tuple[str, str | None]:
+    with _FORGE_CLI_LOCK:
+        lock = _ssh_host_locks.setdefault(host, threading.Lock())
+    with lock:
+        resolved = _ssh_hostnames.get(host)
+        if resolved is None:
+            resolved = _run_ssh_g(host)
+            _ssh_hostnames[host] = resolved
+    return resolved
+
+
+def _remote_host_owner(remote: str) -> tuple[str, str, bool]:
+    if '://' in remote:
+        try:
+            parsed = urlparse(remote)
+            host = (parsed.hostname or '').lower()
+        except ValueError:
+            return '', '', False
+        path = parsed.path
+        over_ssh = 'ssh' in parsed.scheme.lower()
+    else:
+        authority, colon, path = remote.partition(':')
+        if not colon or '/' in authority:
+            return '', '', False
+        host = authority.rpartition('@')[2].lower()
+        over_ssh = True
+    owner = path.lstrip('/').partition('/')[0]
+    return host, owner, over_ssh
+
+
+def _remote_forge_host(remote: str) -> tuple[str, str, str | None]:
+    host, owner, over_ssh = _remote_host_owner(remote)
+    if not host or not over_ssh or host in _GITHUB_HOSTS:
+        return host, owner, None
+    hostname, error = _ssh_hostname(host)
+    return hostname, owner, error
+
+
+def _forge_cli_for_remote(remote: str) -> tuple[str, str]:
+    hostname, owner, _error = _remote_forge_host(remote)
+    if not hostname:
+        raise _ForgeCliError('cannot tell the forge from the origin remote')
+    if hostname in _GITHUB_HOSTS:
+        return 'gh', _gh_org_command(owner)
+    configured = _forge_host_cli(hostname, owner)
+    if configured is not None:
+        return configured
+    return 'fj', 'fj'
 
 
 # --- Token resolution ---------------------------------------------------------
@@ -576,10 +801,116 @@ def _fetch_pr_states(base_url: str, owner: str, repo: str, token: str,
     return states
 
 
+def _map_gh_run_status(status: object, conclusion: object) -> str:
+    """Map gh run status + conclusion onto STATUS_ICON keys."""
+    st = str(status or '').lower()
+    conc = str(conclusion or '').lower()
+    if st in ('in_progress', 'running'):
+        return 'running'
+    if st in ('queued', 'waiting', 'pending', 'requested'):
+        return 'waiting'
+    if st == 'completed':
+        if conc == 'success':
+            return 'success'
+        if conc in ('failure', 'timed_out', 'startup_failure',
+                    'action_required', 'error'):
+            return 'failure'
+        if conc == 'cancelled':
+            return 'cancelled'
+        if conc in ('skipped', 'neutral', 'stale'):
+            return 'skipped'
+        return 'unknown'
+    if st in STATUS_ICON:
+        return st
+    return 'unknown'
+
+
+def _normalize_gh_run(run: dict) -> dict:
+    """Convert one gh-dialect run JSON object into _build_branch_groups shape."""
+    return {
+        'id': run.get('databaseId', run.get('id', 0)) or 0,
+        'prettyref': run.get('headBranch') or run.get('prettyref') or '',
+        'workflow_id': (run.get('workflowName') or run.get('workflow_id')
+                        or run.get('name') or '?'),
+        'title': run.get('displayTitle') or run.get('title') or '',
+        'status': _map_gh_run_status(run.get('status'), run.get('conclusion')),
+        'started': (run.get('startedAt') or run.get('createdAt')
+                    or run.get('started') or ''),
+    }
+
+
+def _get_cli_runs(program: str, workspace: Path, limit: int = 12) -> list[dict]:
+    """Fetch recent CI runs through a gh-compatible forge CLI."""
+    cmd = [
+        program, 'run', 'list', '--limit', str(limit), '--json',
+        'databaseId,workflowName,displayTitle,headBranch,status,conclusion,'
+        'createdAt,startedAt',
+    ]
+    try:
+        r = subprocess.run(
+            cmd, capture_output=True, text=True, errors='replace',
+            cwd=workspace, timeout=_CLI_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        print(f'\033[31mCLI error ({program}): timed out\033[0m')
+        return []
+    except OSError as e:
+        print(f'\033[31mCLI error ({program}): {e.strerror or e}\033[0m')
+        return []
+    if r.returncode != 0:
+        detail = _first_line(r.stderr) or f'exited {r.returncode}'
+        print(f'\033[31mCLI error ({program}): {detail}\033[0m')
+        return []
+    stdout = r.stdout.strip()
+    if not stdout or stdout == 'null':
+        return []
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        print(f'\033[31mCLI error ({program}): unreadable output\033[0m')
+        return []
+    if not isinstance(data, list) or not all(isinstance(i, dict) for i in data):
+        print(f'\033[31mCLI error ({program}): unexpected output\033[0m')
+        return []
+    return [_normalize_gh_run(item) for item in data]
+
+
+def _get_cli_pr_state(program: str, workspace: Path, pr_num: int) -> str:
+    """Get PR state ('open', 'merged', 'closed', or 'unknown') via CLI."""
+    try:
+        r = subprocess.run(
+            [program, 'pr', 'view', str(pr_num), '--json', 'state'],
+            capture_output=True, text=True, errors='replace',
+            cwd=workspace, timeout=_CLI_PR_TIMEOUT,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return 'unknown'
+    if r.returncode != 0:
+        return 'unknown'
+    try:
+        data = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return 'unknown'
+    if isinstance(data, dict):
+        state = str(data.get('state') or '').lower()
+        if (data.get('mergedAt') or data.get('merged_at')
+                or data.get('merged') or state == 'merged'):
+            return 'merged'
+        if state in ('open', 'closed'):
+            return state
+    return 'unknown'
+
+
+def _fetch_cli_pr_states(program: str, workspace: Path,
+                         pr_nums: set[int]) -> dict[int, str]:
+    return {pr_num: _get_cli_pr_state(program, workspace, pr_num)
+            for pr_num in pr_nums}
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            'Compact CI status across all Forgejo repos in a hive. '
+            'Compact CI status across all repos in a hive. '
             'Discovers repos via git remotes in each workspace, queries '
             'recent workflow runs, and prints a per-repo summary.'
         ),
@@ -612,9 +943,9 @@ def main():
             sys.exit(1)
 
     # Discover repos in the hive
-    repos = _discover_repos(hive_root)
-    if not repos:
-        print('\033[31mNo Forgejo repos found in hive\033[0m')
+    targets = _discover_repo_targets(hive_root)
+    if not targets:
+        print('\033[31mNo remote repos found in hive\033[0m')
         sys.exit(1)
 
     spinner = _Spinner()
@@ -623,12 +954,27 @@ def main():
     repos_data: list[tuple[str, list]] = []
     all_pr_states: dict[str, dict[int, str]] = {}
 
-    for base_url, owner, repo in repos:
+    for ws, origin, base_url, owner, repo in targets:
+        try:
+            dialect, program = _forge_cli_for_remote(origin)
+        except _ForgeCliError as e:
+            print(f'\033[31mForge config error: {e}\033[0m')
+            continue
+
+        repo_name = f'{owner}/{repo}'
+        if dialect == 'gh':
+            runs = _get_cli_runs(program, ws, limit=12)
+            repos_data.append((repo_name, runs))
+            pr_nums = _collect_pr_numbers(runs)
+            if pr_nums:
+                all_pr_states[repo_name] = _fetch_cli_pr_states(
+                    program, ws, pr_nums)
+            continue
+
         token = _get_token_from_credentials(base_url)
         if not token:
             continue
 
-        repo_name = f'{owner}/{repo}'
         runs = _get_runs(base_url, owner, repo, token, limit=12)
         repos_data.append((repo_name, runs))
 

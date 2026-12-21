@@ -12,7 +12,7 @@ Subcommands:
   pull         Fast-forward all repos (skips dirty/diverged/held ones, a
                detached HEAD, and a branch not on origin) [--push]
   pr-check     Check PR status for repos on non-default branches [--clean]
-  issues       List open Forgejo issues for each unique repo
+  issues       List open issues for each unique repo
   create       Clone a new repo into the hive with auto-numbered naming
   local        Manage local repo checkouts in .local/
     clone      Clone a repo into .local/ (org/repo format)
@@ -46,9 +46,15 @@ Hold marker:
   git config hive.hold "<reason>"    # pull sweeps skip this repo, printing the reason
   git config --unset hive.hold       # release the hold
 
-GitHub PR lookups (pr-check, window labels, tmux pairs):
+Forge CLI lookups (pr-check, issues, window labels, tmux pairs):
   git config --global gh-org.<owner>.command <program>
       # that GitHub owner's lookups run <program> in place of gh
+  git config --global forge-host.<host>.command <program>
+      # that resolved forge host's lookups run <program> (gh JSON contract)
+  git config --global forge-host.<host>/<owner>.command <program>
+      # optional per-owner override on that resolved forge host
+  git config --global forge-host.<host>.dialect gh|fj
+      # optional dialect for a configured forge host (default: gh)
 
 Examples:
   hive.py status
@@ -1648,36 +1654,45 @@ def _resolve_branches_for_hive(hive: Path) -> None:
     print()
 
 
-# --- PR CLI selection ---------------------------------------------------------
+# --- Forge CLI selection ------------------------------------------------------
 #
-# PR lookups (pr-check, window labels, tmux pairs) run `fj` on a Forgejo
-# remote and a gh-compatible program on a GitHub one. A remote is GitHub when
-# its host is github.com, or is an SSH host alias that `ssh -G` resolves to
-# it. Each GitHub owner (org or user) may name its own program in the global
-# git config, the setting other local tools read too:
+# Forge lookups (pr-check, issues, window labels, tmux pairs) run a
+# gh-compatible program on GitHub remotes, a configured program on any
+# resolved host named under `forge-host.<host>` (or `forge-host.<host>/<owner>`)
+# in the global git config, and `fj` on any other remote (Forgejo).
+#
+# A remote's host is resolved through `ssh -G` when reached over SSH (unless
+# it is already a GitHub host), so SSH host aliases route by their real
+# HostName.
 #
 #   git config --global gh-org.<owner>.command <program>
+#   git config --global forge-host.<host>.command <program>
+#   git config --global forge-host.<host>/<owner>.command <program>
+#   git config --global forge-host.<host>.dialect gh|fj   # default: gh
 #
-# The program runs in place of `gh` with the same arguments: no shell and no
-# splitting. An owner without an entry uses plain `gh`.
+# Each program runs without a shell or word splitting. A GitHub owner without
+# an entry uses plain `gh`. A non-GitHub host without a `forge-host` entry
+# uses `fj`.
 
 _GITHUB_HOSTS = frozenset({'github.com', 'ssh.github.com'})
+_FORGE_DIALECTS = frozenset({'gh', 'fj'})
 _GH_ORG_TIMEOUT = 5.0  # seconds — a local config read
 # `ssh -G` connects nowhere, but it evaluates the user's ssh config, which
 # can run `Match exec` commands (gh resolves an alias remote the same way).
 _SSH_RESOLVE_TIMEOUT = 1.0  # seconds
 
 # Read once per hive invocation: the global config, and each SSH host's
-# resolution. Lookups run in threads: the config read holds the shared lock,
+# resolution. Lookups run in threads: the config reads hold the shared lock,
 # and each host's `ssh -G` holds a lock of its own for that host.
 _PR_CLI_LOCK = threading.Lock()
 _gh_org_config: tuple[dict[str, str], str | None] | None = None
+_forge_host_config: tuple[dict[str, dict[str, str]], str | None] | None = None
 _ssh_hostnames: dict[str, tuple[str, str | None]] = {}
 _ssh_host_locks: dict[str, threading.Lock] = {}
 
 
 class _PrCliError(Exception):
-    """A PR lookup cannot choose its program; the message says why."""
+    """A forge lookup cannot choose its program; the message says why."""
 
 
 def _parse_gh_org_commands(raw: str) -> dict[str, str]:
@@ -1744,6 +1759,95 @@ def _gh_org_command(owner: str) -> str:
     if error is not None:
         raise _PrCliError(f'gh-org config: {error}')
     return commands.get(owner.lower(), 'gh')
+
+
+def _parse_forge_host_config(raw: str) -> dict[str, dict[str, str]]:
+    """Map each lowercased ``host`` or ``host/owner`` target to its settings.
+
+    Reads NUL-terminated ``git config -z`` output. Only
+    ``forge-host.<target>.command`` and ``forge-host.<target>.dialect`` count,
+    and the last non-blank entry for each key wins. Blank or valueless entries
+    are skipped so an earlier entry or fallback applies.
+    """
+    entries: dict[str, dict[str, str]] = {}
+    for entry in raw.split('\0'):
+        key, _newline, value = entry.partition('\n')
+        if not key.startswith('forge-host.'):
+            continue
+        target, _dot, variable = key[len('forge-host.'):].rpartition('.')
+        value = value.strip()
+        if not target or variable not in ('command', 'dialect') or not value:
+            continue
+        if '/' in target:
+            host_part, _slash, owner_part = target.partition('/')
+            if not host_part or not owner_part or '/' in owner_part:
+                continue
+        if variable == 'dialect':
+            value = value.lower()
+        entries.setdefault(target.lower(), {})[variable] = value
+    return entries
+
+
+def _read_forge_host_config() -> tuple[dict[str, dict[str, str]], str | None]:
+    """Read forge-host entries from the global git config, includes followed.
+
+    Returns (entries, error). git exits 1 for a missing/unreadable file or no
+    matching entries. Any other failure, such as a malformed file, returns
+    git's own error text.
+    """
+    try:
+        result = subprocess.run(
+            ['git', 'config', '--global', '--includes', '-z',
+             '--get-regexp', r'^forge-host\.'],
+            capture_output=True, encoding='utf-8', errors='surrogateescape',
+            timeout=_GH_ORG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {}, 'git config timed out'
+    except OSError as exc:
+        return {}, f'git config: {exc}'
+    if result.returncode == 1:
+        return {}, None
+    if result.returncode != 0:
+        text = '; '.join(line.strip() for line in result.stderr.splitlines()
+                         if line.strip())
+        return {}, text or f'git config exited {result.returncode}'
+    return _parse_forge_host_config(result.stdout), None
+
+
+def _forge_host_cli(hostname: str, owner: str) -> tuple[str, str] | None:
+    """Return (dialect, program) for a configured forge host, or None.
+
+    Checks ``forge-host.<hostname>/<owner>`` then ``forge-host.<hostname>``
+    (case-insensitive). An owner entry inherits the host entry's dialect if it
+    does not name one of its own; the default dialect for any configured host
+    is ``gh``. Raises _PrCliError if the global config could not be read or
+    names an unsupported dialect.
+    """
+    global _forge_host_config
+    with _PR_CLI_LOCK:
+        if _forge_host_config is None:
+            _forge_host_config = _read_forge_host_config()
+        entries, error = _forge_host_config
+    if error is not None:
+        raise _PrCliError(f'forge-host config: {error}')
+    host_key = hostname.lower()
+    owner_key = f'{host_key}/{owner.lower()}' if owner else ''
+    host_entry = entries.get(host_key, {})
+    owner_entry = entries.get(owner_key, {}) if owner_key else {}
+    if not host_entry and not owner_entry:
+        return None
+    if 'dialect' in owner_entry:
+        dialect, dialect_target = owner_entry['dialect'], owner_key
+    elif 'dialect' in host_entry:
+        dialect, dialect_target = host_entry['dialect'], host_key
+    else:
+        dialect, dialect_target = 'gh', host_key
+    if dialect not in _FORGE_DIALECTS:
+        raise _PrCliError(
+            f'forge-host config: unsupported dialect {dialect!r} '
+            f'for {dialect_target}')
+    program = owner_entry.get('command') or host_entry.get('command') or dialect
+    return dialect, program
 
 
 def _run_ssh_g(host: str) -> tuple[str, str | None]:
@@ -1834,18 +1938,24 @@ def _is_github_remote(remote: str) -> bool:
 
 
 def _pr_cli_for_remote(remote: str) -> tuple[str, str]:
-    """Choose (dialect, program) for one remote's PR lookups.
+    """Choose (dialect, program) for one remote's forge CLI lookups.
 
-    A GitHub remote gets the gh dialect and its owner's program; any other
-    remote gets `fj`. Raises _PrCliError for a remote without a host, or a
-    GitHub owner whose program cannot be chosen.
+    A GitHub remote gets the gh dialect and its owner's program (from
+    ``gh-org.<owner>.command``, else ``gh``). Any other remote checks
+    ``forge-host.<host>/<owner>`` then ``forge-host.<host>`` in the global
+    git config (defaulting to the ``gh`` dialect when configured), and
+    otherwise falls back to ``fj``. Raises _PrCliError for a remote without
+    a host, or a broken/invalid forge config.
     """
     hostname, owner, _error = _remote_forge_host(remote)
     if not hostname:
         raise _PrCliError('cannot tell the forge from the origin remote')
-    if hostname not in _GITHUB_HOSTS:
-        return 'fj', 'fj'
-    return 'gh', _gh_org_command(owner)
+    if hostname in _GITHUB_HOSTS:
+        return 'gh', _gh_org_command(owner)
+    configured = _forge_host_cli(hostname, owner)
+    if configured is not None:
+        return configured
+    return 'fj', 'fj'
 
 
 # --- PR Check -----------------------------------------------------------------
@@ -2199,13 +2309,30 @@ def _get_repo_slug(repo_path: Path) -> str | None:
 
 
 def _get_issues(repo_path: Path) -> list[dict] | None:
-    """Query fj for open issues in the repo at repo_path.
+    """Query the repo's forge CLI for open issues in repo_path.
 
     Returns list of dicts with keys: number, title, or None on error.
     """
     try:
+        origin = _git(['config', '--get', 'remote.origin.url'],
+                      cwd=repo_path, timeout=_ISSUE_TIMEOUT)
+    except OSError:
+        return None
+    if origin.returncode != 0 or not origin.stdout.strip():
+        return None
+    try:
+        dialect, program = _pr_cli_for_remote(
+            _normalize_origin_url(origin.stdout.strip()))
+    except _PrCliError:
+        return None
+    if dialect == 'gh':
+        cmd = [program, 'issue', 'list', '--state', 'open', '--limit', '100',
+               '--json', 'number,title']
+    else:
+        cmd = [program, 'issue', 'list', '--state', 'open', '--json']
+    try:
         r = subprocess.run(
-            ['fj', 'issue', 'list', '--state', 'open', '--json'],
+            cmd,
             capture_output=True, text=True, cwd=repo_path,
             timeout=_ISSUE_TIMEOUT,
         )
@@ -2215,7 +2342,8 @@ def _get_issues(repo_path: Path) -> list[dict] | None:
         if not stdout or stdout == 'null':
             return []
         issues = json.loads(stdout)
-        if not isinstance(issues, list):
+        if not isinstance(issues, list) or not all(
+                isinstance(i, dict) for i in issues):
             return None
         return [
             {'number': i.get('number', 0), 'title': i.get('title', '')}
@@ -3487,12 +3615,23 @@ def _leaving_refusal(hive: Path, leaving: frozenset[Path] = frozenset()
 
 
 # `hive apiary accounts` lists repos under the forge they are on, when
-# apiary.json names the forges by the start of their repos' origin URLs:
-#   "repo_groups": [{"label": "GitHub", "url_prefix": "https://github.com/"}]
+# apiary.json names the forges by origin URL prefix or resolved hostname:
+#   "repo_groups": [
+#     {"label": "GitHub", "host": "github.com"},
+#     {"label": "Forge", "url_prefix": "https://git.example.com/"}
+#   ]
 _OTHER_REPO_GROUP = 'Other'
 
 # Where an account sorts within its CLI's section.
 _NAMED_ACCOUNT, _UNNAMED_LOGIN, _NO_ACCOUNT = range(3)
+
+
+@dataclass(frozen=True)
+class _RepoGroup:
+    """One matcher entry in apiary.json's repo_groups."""
+    label: str
+    kind: str    # 'url_prefix' or 'host'
+    value: str
 
 
 @dataclass(frozen=True)
@@ -3504,28 +3643,55 @@ class _AccountHeading:
     state: bool | None = None   # logged in, or None if its CLI could not say
 
 
-def _load_repo_groups() -> list[tuple[str, str]]:
-    """The configured (label, origin URL prefix) pairs, in config order."""
+def _load_repo_groups() -> list[_RepoGroup]:
+    """The configured repo group matchers, in config order."""
     raw = (_read_apiary_data() or {}).get('repo_groups', [])
-    try:
-        groups = [(group['label'], group['url_prefix']) for group in raw]
-        valid = isinstance(raw, list) and all(
-            value.strip() for group in groups for value in group)
-    except (TypeError, KeyError, AttributeError):
-        valid = False
+    groups: list[_RepoGroup] = []
+    valid = isinstance(raw, list)
+    if valid:
+        for entry in raw:
+            if not isinstance(entry, dict):
+                valid = False
+                break
+            keys = set(entry)
+            if keys == {'label', 'url_prefix'}:
+                kind = 'url_prefix'
+            elif keys == {'label', 'host'}:
+                kind = 'host'
+            else:
+                valid = False
+                break
+            label, value = entry['label'], entry[kind]
+            if (not isinstance(label, str) or not isinstance(value, str)
+                    or not label.strip() or not value.strip()):
+                valid = False
+                break
+            groups.append(_RepoGroup(
+                label, kind,
+                value.strip().lower() if kind == 'host' else value))
     if not valid:
         # The one key nothing writes for you, so say which one it is.
         _account_error(
             f'Invalid apiary config: {_APIARY_CONFIG}',
             'repo_groups must be a list of '
-            '{"label": "...", "url_prefix": "..."}')
+            '{"label": "...", "url_prefix": "..."} or '
+            '{"label": "...", "host": "..."}')
     return groups
 
 
-def _repo_group(url: str, groups: list[tuple[str, str]]) -> str:
-    """The label of the first configured group whose prefix starts ``url``."""
-    return next((label for label, prefix in groups if url.startswith(prefix)),
-                _OTHER_REPO_GROUP)
+def _repo_group(url: str, groups: list[_RepoGroup]) -> str:
+    """The label of the first configured group matching ``url``."""
+    resolved_host: str | None = None
+    for group in groups:
+        if group.kind == 'url_prefix':
+            if url.startswith(group.value):
+                return group.label
+        else:
+            if resolved_host is None:
+                resolved_host = _remote_forge_host(url)[0]
+            if resolved_host and resolved_host == group.value:
+                return group.label
+    return _OTHER_REPO_GROUP
 
 
 def _select_repo_groups(spec: str, labels: list[str]) -> list[str]:
@@ -3592,7 +3758,7 @@ def _apiary_accounts(args: argparse.Namespace) -> None:
     accounts = _load_accounts()
     groups = _load_repo_groups()
     order = list(dict.fromkeys(
-        [label for label, _ in groups] + [_OTHER_REPO_GROUP]))
+        [group.label for group in groups] + [_OTHER_REPO_GROUP]))
     if args.group is not None:
         order = _select_repo_groups(','.join(args.group), order)
 
@@ -6923,7 +7089,7 @@ def main():
         help='Clean up branches with merged/closed PRs (checkout default, pull, delete)',
     )
 
-    sub.add_parser('issues', help='List open Forgejo issues for each unique repo')
+    sub.add_parser('issues', help='List open issues for each unique repo')
 
     create_parser = sub.add_parser(
         'create',
