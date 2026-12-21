@@ -1829,6 +1829,20 @@ class TestAccounts:
         assert out.index('site') > out.index('━━ GitHub ━━')
         assert out.index('solo') > out.index('━━ GitHub ━━')
 
+    def test_mixed_url_prefix_and_host_precedence_and_group_filter(self, world):
+        world.write({**world.data(), 'repo_groups': [
+            {'label': 'Acme GitHub', 'url_prefix': 'https://github.com/acme/'},
+            {'label': 'GitHub', 'host': 'github.com'},
+        ]})
+        world.clone('acme/infra', 'https://github.com/acme/infra.git')
+        world.clone('globex/infra', 'https://github.com/globex/site.git')
+        out = rows(world.ok('apiary', 'accounts'))
+        assert [r for r in out if '━━' in r] == [
+            '━━ Acme GitHub ━━', '━━ GitHub ━━', '━━ Other ━━']
+        filtered = rows(world.ok('apiary', 'accounts', '--group', 'github'))
+        assert [r for r in filtered if '━━' in r] == ['━━ GitHub ━━']
+        assert 'site' in filtered and 'infra' not in filtered
+
     def one_repo_per_group(self, world) -> dict[str, str]:
         """A repo in each of FORGES' groups and one in none: group to repo."""
         world.write({**world.data(), 'repo_groups': FORGES})

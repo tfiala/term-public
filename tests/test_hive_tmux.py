@@ -851,6 +851,7 @@ class TestTurnRoles:
     def test_pr_cli_selection_follows_the_resolved_remote_host(
             self, monkeypatch, remote, dialect):
         monkeypatch.setattr(hive, '_gh_org_config', ({}, None))
+        monkeypatch.setattr(hive, '_forge_host_config', ({}, None))
         monkeypatch.setattr(hive, '_ssh_hostname', _ssh_alias_stub)
         assert hive._pr_cli_for_remote(remote)[0] == dialect
 
@@ -861,11 +862,27 @@ class TestTurnRoles:
     ])
     def test_github_fetch_shape_follows_the_resolved_remote_host(
             self, tmp_path, monkeypatch, remote, expected):
+        monkeypatch.setattr(hive, '_forge_host_config', ({}, None))
         monkeypatch.setattr(hive, '_ssh_hostname', _ssh_alias_stub)
         fetched = 'fetch origin refs/pull/7/head:feat/thing: storing head'
         with patch.object(hive, '_git_out', return_value=fetched):
             assert hive._derive_turn_role(
                 tmp_path, remote, 'feat/thing', 'main') == expected
+
+    def test_gh_dialect_forge_host_fetch_shape_derives_reviewer(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            hive, '_forge_host_config',
+            ({'forge.example.com': {'command': 'myforge'}}, None))
+        monkeypatch.setattr(
+            hive, '_ssh_hostname',
+            lambda host: ('forge.example.com', None)
+            if host == 'forge-alias' else _ssh_alias_stub(host))
+        fetched = 'fetch origin refs/pull/7/head:feat/thing: storing head'
+        with patch.object(hive, '_git_out', return_value=fetched):
+            assert hive._derive_turn_role(
+                tmp_path, 'ssh://git@forge-alias/acme/widget',
+                'feat/thing', 'main') == 'reviewer'
 
     def test_missing_reflog_does_not_latch(self, tmp_path):
         with patch.object(hive, '_git_out', return_value=None):

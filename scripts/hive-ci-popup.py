@@ -210,13 +210,18 @@ def _parse_forgejo_remote(url: str) -> tuple[str, str, str] | None:
             return None
         base = f'https://{hostname}'
     else:
-        parsed = urlparse(url)
-        if parsed.scheme not in ('http', 'https', 'ssh') or not parsed.hostname:
-            # Not a Forgejo URL — local path, bare path, unsupported scheme.
+        try:
+            parsed = urlparse(url)
+            port = parsed.port
+        except ValueError:
+            return None
+        if (parsed.scheme not in ('http', 'https', 'ssh', 'git+ssh')
+                or not parsed.hostname):
+            # Not a remote URL — local path, bare path, unsupported scheme.
             return None
         base = f'{parsed.scheme}://{parsed.hostname}'
-        if parsed.port:
-            base += f':{parsed.port}'
+        if port:
+            base += f':{port}'
         path = parsed.path
 
     path = path.rstrip('/')
@@ -234,7 +239,7 @@ def _discover_repo_targets(hive: Path) -> list[tuple[Path, str, str, str, str]]:
     """Discover unique repos in the hive with their workspace and raw origin.
 
     Returns list of (workspace, raw_origin, base_url, owner, repo) tuples,
-    deduplicated by (owner, repo) identity.
+    deduplicated by (resolved_host, owner, repo) identity.
     """
     workspaces = _discover_workspaces(hive)
     seen = set()
@@ -250,7 +255,9 @@ def _discover_repo_targets(hive: Path) -> list[tuple[Path, str, str, str, str]]:
             continue
 
         base_url, owner, repo = remote
-        identity = (owner, repo)
+        resolved_host = _remote_forge_host(origin)[0]
+        host_key = (resolved_host or base_url).lower()
+        identity = (host_key, owner.lower(), repo.lower())
         if identity in seen:
             continue
         seen.add(identity)
@@ -392,6 +399,7 @@ def _forge_host_cli(hostname: str, owner: str) -> tuple[str, str] | None:
     owner_entry = entries.get(owner_key, {}) if owner_key else {}
     if not host_entry and not owner_entry:
         return None
+    host_dialect = host_entry.get('dialect', 'gh') if host_entry else None
     if 'dialect' in owner_entry:
         dialect, dialect_target = owner_entry['dialect'], owner_key
     elif 'dialect' in host_entry:
@@ -402,7 +410,12 @@ def _forge_host_cli(hostname: str, owner: str) -> tuple[str, str] | None:
         raise _ForgeCliError(
             f'forge-host config: unsupported dialect {dialect!r} '
             f'for {dialect_target}')
-    program = owner_entry.get('command') or host_entry.get('command') or dialect
+    if 'command' in owner_entry:
+        program = owner_entry['command']
+    elif 'command' in host_entry and host_dialect == dialect:
+        program = host_entry['command']
+    else:
+        program = dialect
     return dialect, program
 
 
@@ -827,8 +840,15 @@ def _map_gh_run_status(status: object, conclusion: object) -> str:
 
 def _normalize_gh_run(run: dict) -> dict:
     """Convert one gh-dialect run JSON object into _build_branch_groups shape."""
+    raw_id = run.get('databaseId')
+    if raw_id is None:
+        raw_id = run.get('id')
+    try:
+        run_id = int(raw_id) if raw_id is not None else 0
+    except (TypeError, ValueError):
+        run_id = 0
     return {
-        'id': run.get('databaseId', run.get('id', 0)) or 0,
+        'id': run_id,
         'prettyref': run.get('headBranch') or run.get('prettyref') or '',
         'workflow_id': (run.get('workflowName') or run.get('workflow_id')
                         or run.get('name') or '?'),
@@ -839,8 +859,19 @@ def _normalize_gh_run(run: dict) -> dict:
     }
 
 
-def _get_cli_runs(program: str, workspace: Path, limit: int = 12) -> list[dict]:
+def _get_cli_runs(program: str, workspace: Path, limit: int = 12, *,
+                  repo_name: str = '',
+                  errors: list[str] | None = None) -> list[dict]:
     """Fetch recent CI runs through a gh-compatible forge CLI."""
+    prefix = f'{repo_name}: ' if repo_name else ''
+
+    def _record(detail: str) -> None:
+        msg = f'\033[31mCLI error ({prefix}{program}): {detail}\033[0m'
+        if errors is not None:
+            errors.append(msg)
+        else:
+            print(msg)
+
     cmd = [
         program, 'run', 'list', '--limit', str(limit), '--json',
         'databaseId,workflowName,displayTitle,headBranch,status,conclusion,'
@@ -852,14 +883,14 @@ def _get_cli_runs(program: str, workspace: Path, limit: int = 12) -> list[dict]:
             cwd=workspace, timeout=_CLI_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
-        print(f'\033[31mCLI error ({program}): timed out\033[0m')
+        _record('timed out')
         return []
     except OSError as e:
-        print(f'\033[31mCLI error ({program}): {e.strerror or e}\033[0m')
+        _record(str(e.strerror or e))
         return []
     if r.returncode != 0:
         detail = _first_line(r.stderr) or f'exited {r.returncode}'
-        print(f'\033[31mCLI error ({program}): {detail}\033[0m')
+        _record(detail)
         return []
     stdout = r.stdout.strip()
     if not stdout or stdout == 'null':
@@ -867,12 +898,25 @@ def _get_cli_runs(program: str, workspace: Path, limit: int = 12) -> list[dict]:
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError:
-        print(f'\033[31mCLI error ({program}): unreadable output\033[0m')
+        _record('unreadable output')
         return []
     if not isinstance(data, list) or not all(isinstance(i, dict) for i in data):
-        print(f'\033[31mCLI error ({program}): unexpected output\033[0m')
+        _record('unexpected output')
         return []
     return [_normalize_gh_run(item) for item in data]
+
+
+def _has_merge_timestamp(value: object) -> bool:
+    """Accept a real merge time while rejecting Go/Forgejo's year-one zero."""
+    if not value:
+        return False
+    try:
+        ts = str(value)
+        if ts.endswith('Z'):
+            ts = ts[:-1] + '+00:00'
+        return datetime.fromisoformat(ts).year > 1
+    except (TypeError, ValueError):
+        return False
 
 
 def _get_cli_pr_state(program: str, workspace: Path, pr_num: int) -> str:
@@ -892,11 +936,14 @@ def _get_cli_pr_state(program: str, workspace: Path, pr_num: int) -> str:
     except json.JSONDecodeError:
         return 'unknown'
     if isinstance(data, dict):
-        state = str(data.get('state') or '').lower()
-        if (data.get('mergedAt') or data.get('merged_at')
-                or data.get('merged') or state == 'merged'):
+        if data.get('merged') is True:
             return 'merged'
-        if state in ('open', 'closed'):
+        state = str(data.get('state') or '').lower()
+        merged_at = data.get('mergedAt') or data.get('merged_at')
+        if (data.get('merged') is not False
+                and _has_merge_timestamp(merged_at)):
+            return 'merged'
+        if state in ('open', 'closed', 'merged'):
             return state
     return 'unknown'
 
@@ -905,6 +952,19 @@ def _fetch_cli_pr_states(program: str, workspace: Path,
                          pr_nums: set[int]) -> dict[int, str]:
     return {pr_num: _get_cli_pr_state(program, workspace, pr_num)
             for pr_num in pr_nums}
+
+
+def _forgejo_api_base(base_url: str, resolved_host: str) -> str:
+    """Normalize an SSH/aliased Forgejo base URL to its HTTPS API origin."""
+    parsed = urlparse(base_url)
+    if parsed.scheme in ('ssh', 'git+ssh') and resolved_host:
+        return f'https://{resolved_host}'
+    if (resolved_host and parsed.hostname
+            and resolved_host != parsed.hostname.lower()):
+        scheme = parsed.scheme if parsed.scheme in ('http', 'https') else 'https'
+        port = f':{parsed.port}' if parsed.port else ''
+        return f'{scheme}://{resolved_host}{port}'
+    return base_url
 
 
 def main():
@@ -948,22 +1008,38 @@ def main():
         print('\033[31mNo remote repos found in hive\033[0m')
         sys.exit(1)
 
+    name_counts: dict[tuple[str, str], int] = {}
+    for _ws, _origin, _base_url, owner, repo in targets:
+        key = (owner.lower(), repo.lower())
+        name_counts[key] = name_counts.get(key, 0) + 1
+
     spinner = _Spinner()
     spinner.start('Fetching CI runs...')
 
     repos_data: list[tuple[str, list]] = []
     all_pr_states: dict[str, dict[int, str]] = {}
+    errors: list[str] = []
+    seen_config_errors: set[str] = set()
 
     for ws, origin, base_url, owner, repo in targets:
+        resolved_host = _remote_forge_host(origin)[0]
+        if name_counts[(owner.lower(), repo.lower())] > 1 and resolved_host:
+            repo_name = f'{resolved_host}/{owner}/{repo}'
+        else:
+            repo_name = f'{owner}/{repo}'
+
         try:
             dialect, program = _forge_cli_for_remote(origin)
         except _ForgeCliError as e:
-            print(f'\033[31mForge config error: {e}\033[0m')
+            msg = f'\033[31mForge config error: {e}\033[0m'
+            if msg not in seen_config_errors:
+                seen_config_errors.add(msg)
+                errors.append(msg)
             continue
 
-        repo_name = f'{owner}/{repo}'
         if dialect == 'gh':
-            runs = _get_cli_runs(program, ws, limit=12)
+            runs = _get_cli_runs(program, ws, limit=12,
+                                 repo_name=repo_name, errors=errors)
             repos_data.append((repo_name, runs))
             pr_nums = _collect_pr_numbers(runs)
             if pr_nums:
@@ -971,22 +1047,26 @@ def main():
                     program, ws, pr_nums)
             continue
 
-        token = _get_token_from_credentials(base_url)
+        api_base = _forgejo_api_base(base_url, resolved_host)
+        token = _get_token_from_credentials(api_base)
         if not token:
             continue
 
-        runs = _get_runs(base_url, owner, repo, token, limit=12)
+        runs = _get_runs(api_base, owner, repo, token, limit=12)
         repos_data.append((repo_name, runs))
 
         # Fetch PR states
         pr_nums = _collect_pr_numbers(runs)
         if pr_nums:
-            pr_states = _fetch_pr_states(base_url, owner, repo, token, pr_nums)
+            pr_states = _fetch_pr_states(api_base, owner, repo, token, pr_nums)
             all_pr_states[repo_name] = pr_states
 
     spinner.stop()
 
-    line_count = _render(repos_data, width, all_pr_states)
+    for err in errors:
+        print(err)
+
+    line_count = len(errors) + _render(repos_data, width, all_pr_states)
 
     if height_file:
         Path(height_file).write_text(str(line_count))

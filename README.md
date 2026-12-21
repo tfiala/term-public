@@ -624,9 +624,10 @@ settings the same way as the other local tools that share `gh-org`:
   blank or valueless entry is skipped, so an earlier entry or the fallback
   applies.
 - A missing or unreadable global config counts as no entries. A malformed one
-  fails lookups with git's own error text instead of silently falling back to
-  the wrong CLI. An unsupported `forge-host.<target>.dialect` fails the same
-  way.
+  fails lookups (`pr-check`, `tmux pairs`, and `hive-ci-popup` surface git's
+  own error text; `hive issues` reports `(query failed)`) instead of silently
+  falling back to the wrong CLI. An unsupported `forge-host.<target>.dialect`
+  fails the same way.
 
 `hive pr-check` shows a failed lookup as `✗ <branch> (PR lookup failed:
 <reason>)`, never as "no PR", and `--clean` leaves that branch alone. On

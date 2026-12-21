@@ -1836,6 +1836,7 @@ def _forge_host_cli(hostname: str, owner: str) -> tuple[str, str] | None:
     owner_entry = entries.get(owner_key, {}) if owner_key else {}
     if not host_entry and not owner_entry:
         return None
+    host_dialect = host_entry.get('dialect', 'gh') if host_entry else None
     if 'dialect' in owner_entry:
         dialect, dialect_target = owner_entry['dialect'], owner_key
     elif 'dialect' in host_entry:
@@ -1846,7 +1847,12 @@ def _forge_host_cli(hostname: str, owner: str) -> tuple[str, str] | None:
         raise _PrCliError(
             f'forge-host config: unsupported dialect {dialect!r} '
             f'for {dialect_target}')
-    program = owner_entry.get('command') or host_entry.get('command') or dialect
+    if 'command' in owner_entry:
+        program = owner_entry['command']
+    elif 'command' in host_entry and host_dialect == dialect:
+        program = host_entry['command']
+    else:
+        program = dialect
     return dialect, program
 
 
@@ -2333,7 +2339,7 @@ def _get_issues(repo_path: Path) -> list[dict] | None:
     try:
         r = subprocess.run(
             cmd,
-            capture_output=True, text=True, cwd=repo_path,
+            capture_output=True, text=True, errors='replace', cwd=repo_path,
             timeout=_ISSUE_TIMEOUT,
         )
         if r.returncode != 0:
@@ -4881,6 +4887,16 @@ def _turn_declared_role(value: str,
     return role if binding == _turn_pair_binding(pair_key) else None
 
 
+def _is_gh_dialect_remote(remote: str) -> bool:
+    """True for GitHub remotes or forge-host remotes configured for the gh dialect."""
+    if _is_github_remote(remote):
+        return True
+    try:
+        return _pr_cli_for_remote(remote)[0] == 'gh'
+    except _PrCliError:
+        return False
+
+
 def _derive_turn_role(workspace: Path, remote: str, branch: str,
                       default: str) -> str | None:
     """Derive checkout provenance from the branch's oldest reflog subject."""
@@ -4906,7 +4922,7 @@ def _derive_turn_role(workspace: Path, remote: str, branch: str,
     if (lowered.startswith('fetch ')
             and (f'/{branch.lower()}' in lowered
                  or 'refs/pull/' in lowered)
-            and _is_github_remote(remote)):
+            and _is_gh_dialect_remote(remote)):
         return 'reviewer'
     return None
 
