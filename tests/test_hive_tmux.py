@@ -851,6 +851,7 @@ class TestTurnRoles:
     def test_pr_cli_selection_follows_the_resolved_remote_host(
             self, monkeypatch, remote, dialect):
         monkeypatch.setattr(hive, '_gh_org_config', ({}, None))
+        monkeypatch.setattr(hive, '_forge_host_config', ({}, None))
         monkeypatch.setattr(hive, '_ssh_hostname', _ssh_alias_stub)
         assert hive._pr_cli_for_remote(remote)[0] == dialect
 
@@ -861,11 +862,27 @@ class TestTurnRoles:
     ])
     def test_github_fetch_shape_follows_the_resolved_remote_host(
             self, tmp_path, monkeypatch, remote, expected):
+        monkeypatch.setattr(hive, '_forge_host_config', ({}, None))
         monkeypatch.setattr(hive, '_ssh_hostname', _ssh_alias_stub)
         fetched = 'fetch origin refs/pull/7/head:feat/thing: storing head'
         with patch.object(hive, '_git_out', return_value=fetched):
             assert hive._derive_turn_role(
                 tmp_path, remote, 'feat/thing', 'main') == expected
+
+    def test_gh_dialect_forge_host_fetch_shape_derives_reviewer(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            hive, '_forge_host_config',
+            ({'forge.example.com': {'command': 'myforge'}}, None))
+        monkeypatch.setattr(
+            hive, '_ssh_hostname',
+            lambda host: ('forge.example.com', None)
+            if host == 'forge-alias' else _ssh_alias_stub(host))
+        fetched = 'fetch origin refs/pull/7/head:feat/thing: storing head'
+        with patch.object(hive, '_git_out', return_value=fetched):
+            assert hive._derive_turn_role(
+                tmp_path, 'ssh://git@forge-alias/acme/widget',
+                'feat/thing', 'main') == 'reviewer'
 
     def test_missing_reflog_does_not_latch(self, tmp_path):
         with patch.object(hive, '_git_out', return_value=None):
@@ -1113,6 +1130,7 @@ class TestTurnPrLookup:
     def _no_gh_org_config(self, monkeypatch):
         """Keep lookups off the real global git config and ssh config."""
         monkeypatch.setattr(hive, '_gh_org_config', ({}, None))
+        monkeypatch.setattr(hive, '_forge_host_config', ({}, None))
         monkeypatch.setattr(hive, '_ssh_hostname', _ssh_alias_stub)
 
     @pytest.mark.parametrize(('pr', 'expected'), [
@@ -1309,6 +1327,39 @@ class TestTurnPrLookup:
                 ('wanted',), time.monotonic() + 5)
         assert result == {'state': 'none'}
         assert {c.args[0] for c in run.call_args_list} == {'fj'}
+
+    def test_forge_host_lookup_runs_the_configured_program(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            hive, '_forge_host_config',
+            ({'forge.example.com': {'command': 'myforge'}}, None))
+        monkeypatch.setattr(
+            hive, '_ssh_hostname',
+            lambda host: ('forge.example.com', None)
+            if host == 'forge-alias' else _ssh_alias_stub(host))
+        with patch.object(
+                hive, '_run_turn_pr_cli', side_effect=[[], []]) as run:
+            result = hive._lookup_turn_pr(
+                tmp_path, ('ssh://git@forge-alias/acme/widget', 'feat/thing'),
+                ('wanted',), time.monotonic() + 5)
+        assert result == {'state': 'none'}
+        assert [c.args[0] for c in run.call_args_list] == ['myforge'] * 2
+        assert run.call_args_list[1].args[2][-2:] == [
+            '--search', 'sort:updated-desc']
+
+    def test_unreadable_forge_host_config_fails_with_gits_text(
+            self, tmp_path, monkeypatch):
+        error = 'fatal: bad config line 9 in file /cfg/gitconfig'
+        monkeypatch.setattr(hive, '_forge_host_config', ({}, error))
+        with patch.object(hive, '_run_turn_pr_cli') as run:
+            result = hive._lookup_turn_pr(
+                tmp_path, ('https://forge.example.com/acme/widget',
+                           'feat/thing'),
+                ('wanted',), time.monotonic() + 5)
+        run.assert_not_called()
+        assert result['state'] == 'unknown'
+        assert error in result['reason']
+        assert result['_cacheable'] is False
 
     def test_lookup_failure_is_unknown_and_not_cacheable(self, tmp_path):
         with patch.object(hive, '_run_turn_pr_cli', return_value=None):

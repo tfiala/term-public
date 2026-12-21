@@ -440,3 +440,290 @@ class TestCollectPrNumbers:
         result = hive_ci_popup._collect_pr_numbers(runs)
 
         assert result == {57, 58}
+
+
+class TestGhRunMapping:
+    """Tests for gh-dialect CI run status & record normalization."""
+
+    @pytest.mark.parametrize(('status', 'conclusion', 'expected'), [
+        ('in_progress', None, 'running'),
+        ('queued', None, 'waiting'),
+        ('waiting', None, 'waiting'),
+        ('pending', None, 'waiting'),
+        ('requested', None, 'waiting'),
+        ('completed', 'success', 'success'),
+        ('completed', 'failure', 'failure'),
+        ('completed', 'timed_out', 'failure'),
+        ('completed', 'startup_failure', 'failure'),
+        ('completed', 'action_required', 'failure'),
+        ('completed', 'error', 'failure'),
+        ('completed', 'cancelled', 'cancelled'),
+        ('completed', 'skipped', 'skipped'),
+        ('completed', 'neutral', 'skipped'),
+        ('completed', 'weird', 'unknown'),
+        ('success', None, 'success'),
+        ('bogus', None, 'unknown'),
+    ])
+    def test_map_gh_run_status(self, status, conclusion, expected) -> None:
+        assert hive_ci_popup._map_gh_run_status(status, conclusion) == expected
+
+    def test_normalize_gh_run(self) -> None:
+        raw = {
+            'databaseId': 42,
+            'workflowName': 'ci.yml',
+            'displayTitle': 'Add widget',
+            'headBranch': '#19',
+            'status': 'completed',
+            'conclusion': 'success',
+            'createdAt': '2026-07-01T12:00:00Z',
+            'startedAt': '2026-07-01T12:01:00Z',
+        }
+        assert hive_ci_popup._normalize_gh_run(raw) == {
+            'id': 42,
+            'prettyref': '#19',
+            'workflow_id': 'ci.yml',
+            'title': 'Add widget',
+            'status': 'success',
+            'started': '2026-07-01T12:01:00Z',
+        }
+
+    @pytest.mark.parametrize(('raw', 'expected_id'), [
+        ({'databaseId': None, 'id': 42}, 42),
+        ({'databaseId': '100'}, 100),
+        ({'databaseId': 'run-abc'}, 0),
+        ({'databaseId': None, 'id': None}, 0),
+    ])
+    def test_normalize_gh_run_id_coercion_and_fallback(
+            self, raw, expected_id) -> None:
+        normalized = hive_ci_popup._normalize_gh_run(raw)
+        assert normalized['id'] == expected_id
+        assert isinstance(normalized['id'], int)
+
+    def test_parse_forgejo_remote_handles_malformed_url_and_git_ssh(self) -> None:
+        assert hive_ci_popup._parse_forgejo_remote(
+            'ssh://git@[broken/acme/widget') is None
+        assert hive_ci_popup._parse_forgejo_remote(
+            'https://host:badport/acme/widget') is None
+        assert hive_ci_popup._parse_forgejo_remote(
+            'git+ssh://git@git.example.com/acme/widget.git') == (
+                'git+ssh://git.example.com', 'acme', 'widget')
+
+
+class TestForgeCliPopup:
+    """Tests for forge-host / GitHub CLI dispatch in hive-ci-popup."""
+
+    @pytest.fixture
+    def cli_env(self, tmp_path: Path, monkeypatch):
+        import os
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        log = tmp_path / 'calls.jsonl'
+        script = f'''#!{sys.executable}
+import json, os, sys
+name = os.path.basename(sys.argv[0])
+with open({str(log)!r}, 'a') as f:
+    f.write(json.dumps([name] + sys.argv[1:]) + '\\n')
+if name == 'ssh':
+    aliases = {{'forge-alias': 'forge.example.com', 'github-acme': 'github.com'}}
+    print('hostname ' + aliases.get(sys.argv[-1], sys.argv[-1]))
+    sys.exit(0)
+if sys.argv[1:3] == ['run', 'list']:
+    sys.stdout.write(os.environ.get('FAKE_RUNS_' + name.upper(), '[]'))
+    sys.exit(int(os.environ.get('FAKE_RC_' + name.upper(), '0')))
+if sys.argv[1:3] == ['pr', 'view']:
+    sys.stdout.write(os.environ.get('FAKE_PR_' + name.upper(), '{{"state":"MERGED"}}'))
+    sys.exit(0)
+sys.exit(1)
+'''
+        for name in ('ssh', 'gh', 'ghacme', 'myforge'):
+            prog = bin_dir / name
+            prog.write_text(script)
+            prog.chmod(0o755)
+        cfg = tmp_path / 'gitconfig'
+        monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(cfg))
+        monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+        monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+        monkeypatch.setattr(hive_ci_popup, '_gh_org_config', None)
+        monkeypatch.setattr(hive_ci_popup, '_forge_host_config', None)
+        monkeypatch.setattr(hive_ci_popup, '_ssh_hostnames', {})
+        monkeypatch.setattr(hive_ci_popup, '_ssh_host_locks', {})
+        return tmp_path, cfg, log
+
+    def test_forge_cli_selection_for_github_custom_and_forgejo(self, cli_env):
+        _tmp, cfg, _log = cli_env
+        cfg.write_text(
+            '[gh-org "acme"]\n\tcommand = ghacme\n'
+            '[forge-host "forge.example.com"]\n\tcommand = myforge\n')
+        assert hive_ci_popup._forge_cli_for_remote(
+            'git@github-acme:acme/widget.git') == ('gh', 'ghacme')
+        assert hive_ci_popup._forge_cli_for_remote(
+            'ssh://git@forge-alias/acme/widget.git') == ('gh', 'myforge')
+        assert hive_ci_popup._forge_cli_for_remote(
+            'https://git.example.com/acme/widget.git') == ('fj', 'fj')
+
+    def test_main_renders_runs_and_pr_state_from_forge_host_cli(
+            self, cli_env, monkeypatch, capsys):
+        tmp, cfg, log = cli_env
+        cfg.write_text('[forge-host "forge.example.com"]\n\tcommand = myforge\n')
+        hive_root = tmp / 'hive'
+        ws = hive_root / 'repo-1'
+        ws.mkdir(parents=True)
+        (ws / '.git').mkdir()
+        monkeypatch.setattr(
+            hive_ci_popup, '_git',
+            lambda *args, cwd=None: 'ssh://git@forge-alias/acme/widget.git'
+            if args == ('remote', 'get-url', 'origin') else None)
+        monkeypatch.setenv('FAKE_RUNS_MYFORGE', json.dumps([
+            {
+                'databaseId': 10,
+                'workflowName': 'ci.yml',
+                'displayTitle': 'Merge feature',
+                'headBranch': '#7',
+                'status': 'completed',
+                'conclusion': 'success',
+                'startedAt': '2026-07-01T12:00:00Z',
+            },
+        ]))
+        monkeypatch.setenv('FAKE_PR_MYFORGE', json.dumps({'state': 'MERGED'}))
+        monkeypatch.setattr(sys, 'argv', [
+            'hive-ci-popup', '--hive-root', str(hive_root), '--width', '80'])
+        hive_ci_popup.main()
+        out = capsys.readouterr().out
+        assert 'acme/widget' in out
+        assert 'PR #7' in out
+        assert '\033[2;9m' in out  # strikethrough for merged PR
+        assert '1 repo(s), 1 runs' in out
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        assert calls[0] == ['ssh', '-G', '--', 'forge-alias']
+        assert calls[1][:4] == ['myforge', 'run', 'list', '--limit']
+        assert calls[2] == ['myforge', 'pr', 'view', '7', '--json', 'state']
+
+    def test_get_cli_runs_surfaces_error(self, cli_env, monkeypatch, capsys):
+        tmp, _cfg, _log = cli_env
+        monkeypatch.setenv('FAKE_RC_MYFORGE', '1')
+        assert hive_ci_popup._get_cli_runs('myforge', tmp) == []
+        assert 'CLI error (myforge)' in capsys.readouterr().out
+
+    def test_get_cli_runs_handles_null_bad_json_and_timeout(
+            self, cli_env, monkeypatch, capsys):
+        import subprocess
+        tmp, _cfg, _log = cli_env
+        monkeypatch.setenv('FAKE_RUNS_MYFORGE', 'null')
+        assert hive_ci_popup._get_cli_runs('myforge', tmp) == []
+        assert capsys.readouterr().out == ''
+
+        monkeypatch.setenv('FAKE_RUNS_MYFORGE', 'not-json')
+        assert hive_ci_popup._get_cli_runs('myforge', tmp) == []
+        assert 'unreadable output' in capsys.readouterr().out
+
+        with mock.patch.object(
+                hive_ci_popup.subprocess, 'run',
+                side_effect=subprocess.TimeoutExpired(['myforge'], 15)):
+            assert hive_ci_popup._get_cli_runs('myforge', tmp) == []
+        assert 'timed out' in capsys.readouterr().out
+
+    @pytest.mark.parametrize(('payload', 'expected'), [
+        ({'state': 'OPEN', 'merged': False,
+          'mergedAt': '0001-01-01T00:00:00Z'}, 'open'),
+        ({'state': 'OPEN', 'mergedAt': '0001-01-01T00:00:00Z'}, 'open'),
+        ({'state': 'OPEN', 'merged': 'false'}, 'open'),
+        ({'state': 'CLOSED', 'merged': False,
+          'mergedAt': '2026-09-01T00:00:00Z'}, 'closed'),
+        ({'state': 'CLOSED', 'mergedAt': '2026-09-01T00:00:00Z'}, 'merged'),
+        ({'state': 'MERGED'}, 'merged'),
+        ({'state': 'CLOSED', 'merged': True}, 'merged'),
+    ])
+    def test_get_cli_pr_state_guards_zero_timestamps(
+            self, cli_env, monkeypatch, payload, expected):
+        tmp, _cfg, _log = cli_env
+        monkeypatch.setenv('FAKE_PR_MYFORGE', json.dumps(payload))
+        assert hive_ci_popup._get_cli_pr_state('myforge', tmp, 7) == expected
+
+    def test_main_dedupes_config_errors_and_counts_in_height_file(
+            self, cli_env, monkeypatch, capsys):
+        tmp, cfg, _log = cli_env
+        cfg.write_text('[forge-host "broken"\n')
+        hive_root = tmp / 'hive'
+        for name in ('repo-a', 'repo-b'):
+            ws = hive_root / name
+            ws.mkdir(parents=True)
+            (ws / '.git').mkdir()
+        remotes = {
+            str(hive_root / 'repo-a'): 'https://forge.example.com/acme/a.git',
+            str(hive_root / 'repo-b'): 'https://forge.example.com/acme/b.git',
+        }
+        monkeypatch.setattr(
+            hive_ci_popup, '_git',
+            lambda *args, cwd=None: remotes.get(str(cwd))
+            if args == ('remote', 'get-url', 'origin') else None)
+        height_file = tmp / 'height'
+        monkeypatch.setattr(sys, 'argv', [
+            'hive-ci-popup', '--hive-root', str(hive_root),
+            '--height-file', str(height_file)])
+        hive_ci_popup.main()
+        out = capsys.readouterr().out
+        assert out.count('Forge config error:') == 1
+        assert int(height_file.read_text()) == len(out.splitlines())
+
+    def test_main_disambiguates_same_owner_repo_across_forges(
+            self, cli_env, monkeypatch, capsys):
+        tmp, cfg, _log = cli_env
+        cfg.write_text(
+            '[gh-org "acme"]\n\tcommand = ghacme\n'
+            '[forge-host "forge.example.com"]\n\tcommand = myforge\n')
+        hive_root = tmp / 'hive'
+        for name in ('ws-1', 'ws-2'):
+            ws = hive_root / name
+            ws.mkdir(parents=True)
+            (ws / '.git').mkdir()
+        remotes = {
+            str(hive_root / 'ws-1'): 'git@github-acme:acme/widget.git',
+            str(hive_root / 'ws-2'): 'ssh://git@forge-alias/acme/widget.git',
+        }
+        monkeypatch.setattr(
+            hive_ci_popup, '_git',
+            lambda *args, cwd=None: remotes.get(str(cwd))
+            if args == ('remote', 'get-url', 'origin') else None)
+        run = lambda rid, title: json.dumps([{
+            'databaseId': rid, 'workflowName': 'ci.yml',
+            'displayTitle': title, 'headBranch': 'main',
+            'status': 'completed', 'conclusion': 'success',
+            'startedAt': '2026-07-01T12:00:00Z',
+        }])
+        monkeypatch.setenv('FAKE_RUNS_GHACME', run(1, 'GitHub run'))
+        monkeypatch.setenv('FAKE_RUNS_MYFORGE', run(2, 'Forge run'))
+        monkeypatch.setattr(sys, 'argv', [
+            'hive-ci-popup', '--hive-root', str(hive_root), '--width', '90'])
+        hive_ci_popup.main()
+        out = capsys.readouterr().out
+        assert 'github.com/acme/widget' in out
+        assert 'forge.example.com/acme/widget' in out
+        assert 'GitHub run' in out
+        assert 'Forge run' in out
+
+    def test_main_forgejo_http_api_regression(
+            self, cli_env, monkeypatch, capsys):
+        tmp, _cfg, _log = cli_env
+        hive_root = tmp / 'hive'
+        ws = hive_root / 'repo-1'
+        ws.mkdir(parents=True)
+        (ws / '.git').mkdir()
+        monkeypatch.setattr(
+            hive_ci_popup, '_git',
+            lambda *args, cwd=None: 'https://git.example.com/acme/widget.git'
+            if args == ('remote', 'get-url', 'origin') else None)
+        monkeypatch.setattr(
+            hive_ci_popup, '_get_token_from_credentials', lambda base: 'tok')
+        monkeypatch.setattr(
+            hive_ci_popup, '_get_runs',
+            lambda base, owner, repo, tok, limit=12: [{
+                'id': 5, 'prettyref': 'main', 'workflow_id': 'ci.yml',
+                'title': 'Forgejo run', 'status': 'success',
+                'started': '2026-07-01T12:00:00Z',
+            }])
+        monkeypatch.setattr(sys, 'argv', [
+            'hive-ci-popup', '--hive-root', str(hive_root), '--width', '90'])
+        hive_ci_popup.main()
+        out = capsys.readouterr().out
+        assert 'acme/widget' in out
+        assert 'Forgejo run' in out

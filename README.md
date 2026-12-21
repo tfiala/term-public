@@ -577,16 +577,19 @@ window 10 in a hive session. For any window number, press backtick+`'`, enter
 the number, and press Enter. Numbered workspaces are assigned to windows in
 numeric suffix order (`wg-2` before `wg-10`).
 
-## Hive PR lookups
+## Hive forge lookups
 
-`hive pr-check`, the tmux window labels and the turn indicator look up PRs
-through the forge's CLI: `fj` for a Forgejo remote, `gh` or a gh-compatible
-program for a GitHub one. A remote is on GitHub when its host is `github.com`
-(or `ssh.github.com`), or an SSH host alias that `ssh -G` resolves to one of
-them. `ssh -G` connects nowhere, but it evaluates your ssh config, `Match exec`
-commands included, as `gh` itself does for an alias remote. hive runs it once
-per SSH host per run, with a one-second limit. A host it cannot resolve in
-time counts as itself, so a Forgejo host still uses `fj`.
+`hive pr-check`, `hive issues`, `hive-ci-popup`, the tmux window labels and
+the turn indicator look up PRs, issues and CI runs through the forge's CLI
+(or Forgejo's HTTP API for `hive-ci-popup`): `gh` or a gh-compatible program
+for GitHub remotes and configured forge hosts, and `fj` for any other remote
+(Forgejo). A remote's host is resolved through `ssh -G` when reached over SSH
+(unless it is already `github.com` or `ssh.github.com`), so SSH host aliases
+route by their real `HostName`. `ssh -G` connects nowhere, but it evaluates
+your ssh config, `Match exec` commands included, as `gh` itself does for an
+alias remote. hive runs it once per SSH host per run, with a one-second limit.
+A host it cannot resolve in time counts as itself, so a Forgejo host still
+uses `fj`.
 
 Some GitHub owners' repos are visible only to another account, for example
 through a wrapper that runs `gh` with its own config. Name that program per
@@ -596,19 +599,35 @@ owner (org or user) in the global git config:
 git config --global gh-org.someorg.command ghsomeorg
 ```
 
-The owner comes from the remote's path and matches without regard to case.
-The program runs in place of `gh` with the same arguments, without a shell or
-word splitting. An owner without an entry uses plain `gh`. hive reads the same
-entries the same way as the other local tools that share this setting:
+Other git hosts (for example GitHub Enterprise or a self-hosted forge with a
+`gh`-compatible CLI adapter) can be configured per resolved host or per
+resolved `<host>/<owner>` in the global git config:
 
-- Only the `command` entries of the global config count, `include`d files
-  included, read once per run. An `includeIf` is judged against the directory
-  hive runs from.
-- The last entry for an owner wins. Values are trimmed, and an empty, blank or
-  valueless entry is skipped, so an earlier entry, or plain `gh`, applies.
+```bash
+git config --global forge-host.git.example.com.command my-forge-cli
+git config --global forge-host.git.example.com/acme.command my-forge-acme
+git config --global forge-host.git.example.com.dialect gh   # gh (default) or fj
+```
+
+The owner and host match without regard to case, with `<host>/<owner>`
+checked before `<host>` (inheriting the host's `dialect` when the owner entry
+does not set one). A configured host defaults to the `gh` JSON CLI contract
+(`pr list`, `pr view`, `issue list`, `run list`). Each program runs without a
+shell or word splitting. A GitHub owner without an entry uses plain `gh`; a
+non-GitHub host without a `forge-host` entry uses `fj`. hive reads both
+settings the same way as the other local tools that share `gh-org`:
+
+- Only the `command` (and for `forge-host`, `dialect`) entries of the global
+  config count, `include`d files included, read once per run. An `includeIf`
+  is judged against the directory hive runs from.
+- The last entry for an owner or host wins. Values are trimmed, and an empty,
+  blank or valueless entry is skipped, so an earlier entry or the fallback
+  applies.
 - A missing or unreadable global config counts as no entries. A malformed one
-  fails every GitHub lookup with git's own error text instead of falling back
-  to plain `gh`, which may be the wrong account.
+  fails lookups (`pr-check`, `tmux pairs`, and `hive-ci-popup` surface git's
+  own error text; `hive issues` reports `(query failed)`) instead of silently
+  falling back to the wrong CLI. An unsupported `forge-host.<target>.dialect`
+  fails the same way.
 
 `hive pr-check` shows a failed lookup as `✗ <branch> (PR lookup failed:
 <reason>)`, never as "no PR", and `--clean` leaves that branch alone. On
@@ -735,15 +754,16 @@ would read the same, each is followed by its hive's path, such as
 told apart the same way, and so is any login that is not working: that hive is
 the one to log in again.
 
-The groups are yours to name, in `~/.config/hive/apiary.json`. Each one is a
-label and the start of an origin URL, as `git config remote.origin.url` prints
-it but without `.git` or a user name in an `https` URL:
+The groups are yours to name, in `~/.config/hive/apiary.json`. Each entry is a
+label plus either `"url_prefix"` (matching the start of an origin URL without
+`.git` or an `https` user part) or `"host"` (matching the remote's hostname
+case-insensitively after `ssh -G` alias resolution):
 
 ```json
 "repo_groups": [
-  {"label": "Forgejo (home)", "url_prefix": "https://git.example.com/"},
-  {"label": "GitHub", "url_prefix": "https://github.com/"},
-  {"label": "GitHub", "url_prefix": "git@github.com:"}
+  {"label": "Forgejo (home)", "host": "git.example.com"},
+  {"label": "GitHub", "host": "github.com"},
+  {"label": "Other Forge", "url_prefix": "https://other.example.com/"}
 ]
 ```
 

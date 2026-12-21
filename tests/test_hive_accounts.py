@@ -735,6 +735,11 @@ class TestApiaryConfig:
         [{'label': '', 'url_prefix': 'https://github.com/'}],
         [{'label': 'GitHub', 'url_prefix': ''}],
         [{'label': 'GitHub', 'url_prefix': ' '}],
+        [{'label': 'GitHub', 'host': ''}],
+        [{'label': 'GitHub', 'host': ' '}],
+        [{'label': 'GitHub', 'host': 1}],
+        [{'label': 'GitHub', 'url_prefix': 'https://github.com/', 'host': 'github.com'}],
+        [{'label': 'GitHub', 'host': 'github.com', 'extra': 'x'}],
         [{'label': 'GitHub', 'prefix': 'https://github.com/'}],
         '',
         {},
@@ -1797,6 +1802,46 @@ class TestAccounts:
         out = rows(world.ok('apiary', 'accounts'))
         assert [r for r in out if '━━' in r] == [
             '━━ Acme ━━', '━━ GitHub ━━', '━━ Other ━━']
+
+    def test_host_repo_groups_match_https_ssh_and_ssh_aliases(self, world):
+        ssh_stub = world.bin / 'ssh'
+        ssh_stub.write_text(
+            '#!/bin/sh\n'
+            'host="$3"\n'
+            'case "$host" in\n'
+            '  github-acme) echo "hostname github.com" ;;\n'
+            '  forge-acme) echo "hostname forge.example.com" ;;\n'
+            '  *) echo "hostname $host" ;;\n'
+            'esac\n')
+        ssh_stub.chmod(0o755)
+        world.write({**world.data(), 'repo_groups': [
+            {'label': 'Custom Forge', 'host': 'forge.example.com'},
+            {'label': 'GitHub', 'host': 'GitHub.COM'},
+        ]})
+        world.clone('acme/infra', 'ssh://git@forge-acme/acme/infra.git')
+        world.clone('globex/infra', 'git@github-acme:globex/site.git')
+        world.clone('solo', 'https://github.com/me/solo.git')
+        out = world.ok('apiary', 'accounts')
+        assert '━━ Custom Forge ━━' in out
+        assert '━━ GitHub ━━' in out
+        assert '━━ Other ━━' not in out
+        assert out.index('infra') < out.index('━━ GitHub ━━')
+        assert out.index('site') > out.index('━━ GitHub ━━')
+        assert out.index('solo') > out.index('━━ GitHub ━━')
+
+    def test_mixed_url_prefix_and_host_precedence_and_group_filter(self, world):
+        world.write({**world.data(), 'repo_groups': [
+            {'label': 'Acme GitHub', 'url_prefix': 'https://github.com/acme/'},
+            {'label': 'GitHub', 'host': 'github.com'},
+        ]})
+        world.clone('acme/infra', 'https://github.com/acme/infra.git')
+        world.clone('globex/infra', 'https://github.com/globex/site.git')
+        out = rows(world.ok('apiary', 'accounts'))
+        assert [r for r in out if '━━' in r] == [
+            '━━ Acme GitHub ━━', '━━ GitHub ━━', '━━ Other ━━']
+        filtered = rows(world.ok('apiary', 'accounts', '--group', 'github'))
+        assert [r for r in filtered if '━━' in r] == ['━━ GitHub ━━']
+        assert 'site' in filtered and 'infra' not in filtered
 
     def one_repo_per_group(self, world) -> dict[str, str]:
         """A repo in each of FORGES' groups and one in none: group to repo."""

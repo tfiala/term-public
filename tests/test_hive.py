@@ -727,8 +727,9 @@ class TestClassifyPr:
 
 class TestGetPrInfo:
     @pytest.fixture(autouse=True)
-    def _forgejo_remote(self):
+    def _forgejo_remote(self, monkeypatch):
         """A Forgejo origin: fj runs, with no ssh or global config read."""
+        monkeypatch.setattr(hive, '_forge_host_config', ({}, None))
         origin = subprocess.CompletedProcess(
             [], 0, stdout='https://git.example.com/acme/widget.git\n',
             stderr='')
@@ -1461,6 +1462,16 @@ class TestGetRepoSlug:
 
 
 class TestGetIssues:
+    @pytest.fixture(autouse=True)
+    def _forgejo_remote(self, monkeypatch):
+        """A Forgejo origin: fj runs, with no ssh or global config read."""
+        monkeypatch.setattr(hive, '_forge_host_config', ({}, None))
+        origin = subprocess.CompletedProcess(
+            [], 0, stdout='https://git.example.com/acme/widget.git\n',
+            stderr='')
+        with patch.object(hive, '_git', return_value=origin):
+            yield
+
     def _make_run(self, stdout, returncode=0):
         return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr='')
 
@@ -1469,10 +1480,32 @@ class TestGetIssues:
             {'number': 42, 'title': 'Bug report'},
             {'number': 38, 'title': 'Feature request'},
         ])
-        with patch('hive.subprocess.run', return_value=self._make_run(data)):
+        with patch('hive.subprocess.run', return_value=self._make_run(data)) as run:
             result = hive._get_issues(Path('/repo'))
         assert len(result) == 2
         assert result[0] == {'number': 42, 'title': 'Bug report'}
+        assert run.call_args.args[0] == [
+            'fj', 'issue', 'list', '--state', 'open', '--json']
+
+    def test_gh_dialect_uses_json_fields(self, monkeypatch):
+        monkeypatch.setattr(hive, '_gh_org_config', ({'acme': 'ghacme'}, None))
+        origin = subprocess.CompletedProcess(
+            [], 0, stdout='https://github.com/acme/widget.git\n', stderr='')
+        data = json.dumps([{'number': 7, 'title': 'GH issue'}])
+        with patch.object(hive, '_git', return_value=origin), \
+             patch('hive.subprocess.run', return_value=self._make_run(data)) as run:
+            result = hive._get_issues(Path('/repo'))
+        assert result == [{'number': 7, 'title': 'GH issue'}]
+        assert run.call_args.args[0] == [
+            'ghacme', 'issue', 'list', '--state', 'open', '--limit', '100',
+            '--json', 'number,title']
+
+    def test_missing_origin_returns_none(self):
+        origin = subprocess.CompletedProcess([], 1, stdout='', stderr='')
+        with patch.object(hive, '_git', return_value=origin), \
+             patch('hive.subprocess.run') as run:
+            assert hive._get_issues(Path('/repo')) is None
+        run.assert_not_called()
 
     def test_null_output_returns_empty_list(self):
         with patch('hive.subprocess.run',
@@ -1501,6 +1534,11 @@ class TestGetIssues:
     def test_malformed_json_returns_none(self):
         with patch('hive.subprocess.run',
                    return_value=self._make_run('not json')):
+            assert hive._get_issues(Path('/repo')) is None
+
+    def test_non_dict_entries_return_none(self):
+        with patch('hive.subprocess.run',
+                   return_value=self._make_run('[1, 2]')):
             assert hive._get_issues(Path('/repo')) is None
 
 

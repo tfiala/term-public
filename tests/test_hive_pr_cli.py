@@ -41,7 +41,8 @@ if name == 'ssh':
         sys.stderr.write('ssh: broken config line 3\\n')
         sys.exit(255)
     aliases = {{'github-someorg': 'github.com',
-               'github-443': 'ssh.github.com'}}
+               'github-443': 'ssh.github.com',
+               'forge-alias': 'forge.example.com'}}
     print('user git')
     print('hostname ' + aliases.get(host, host))
     sys.exit(0)
@@ -58,7 +59,7 @@ def env(tmp_path, monkeypatch):
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     log = tmp_path / 'calls.jsonl'
-    for name in ('ssh', 'gh', 'fj', 'ghsomeorg'):
+    for name in ('ssh', 'gh', 'fj', 'ghsomeorg', 'myforge', 'myforgeacme', 'myfj'):
         program = bin_dir / name
         program.write_text(_FAKE.format(python=sys.executable, log=str(log)))
         program.chmod(0o755)
@@ -67,6 +68,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
     monkeypatch.setattr(hive, '_gh_org_config', None)
+    monkeypatch.setattr(hive, '_forge_host_config', None)
     monkeypatch.setattr(hive, '_ssh_hostnames', {})
     monkeypatch.setattr(hive, '_ssh_host_locks', {})
     hive_root = tmp_path / 'hive'
@@ -411,18 +413,98 @@ class TestPrCliForRemote:
         env.write_config('[gh-org "someorg"]\n\tcommand = ghsomeorg\n')
         assert hive._pr_cli_for_remote(remote) == ('gh', 'ghsomeorg')
 
-    def test_forgejo_remote_uses_fj_without_reading_config(
+    def test_forgejo_remote_uses_fj_without_reading_gh_org_config(
             self, env, monkeypatch):
         monkeypatch.setattr(hive, '_read_gh_org_config', _raise(AssertionError))
         assert hive._pr_cli_for_remote(
             'https://git.example.com/acme/widget') == ('fj', 'fj')
 
-    def test_malformed_config_fails_github_but_not_forgejo(self, env):
+    def test_malformed_config_fails_all_hosts(self, env):
         env.write_config('[gh-org "someorg"\n')
         with pytest.raises(hive._PrCliError, match='bad config line'):
             hive._pr_cli_for_remote('https://github.com/otherowner/widget')
+        with pytest.raises(hive._PrCliError, match='bad config line'):
+            hive._pr_cli_for_remote('https://git.example.com/acme/widget')
+
+    def test_forge_host_command_defaults_to_gh_dialect(self, env):
+        env.write_config('[forge-host "forge.example.com"]\n'
+                         '\tcommand = myforge\n')
         assert hive._pr_cli_for_remote(
-            'https://git.example.com/acme/widget') == ('fj', 'fj')
+            'https://forge.example.com/acme/widget') == ('gh', 'myforge')
+
+    def test_forge_host_ssh_alias_resolves_before_lookup(self, env):
+        env.write_config('[forge-host "forge.example.com"]\n'
+                         '\tcommand = myforge\n')
+        assert hive._pr_cli_for_remote(
+            'ssh://git@forge-alias/acme/widget.git') == ('gh', 'myforge')
+        assert env.calls() == [['ssh', '-G', '--', 'forge-alias']]
+
+    def test_forge_host_owner_overrides_host_and_inherits_dialect(self, env):
+        env.write_config(
+            '[forge-host "forge.example.com"]\n'
+            '\tcommand = myforge\n'
+            '\tdialect = fj\n'
+            '[forge-host "forge.example.com/acme"]\n'
+            '\tcommand = myforgeacme\n')
+        assert hive._pr_cli_for_remote(
+            'ssh://git@forge-alias/Acme/widget') == ('fj', 'myforgeacme')
+        assert hive._pr_cli_for_remote(
+            'ssh://git@forge-alias/other/widget') == ('fj', 'myforge')
+
+    def test_forge_host_owner_can_override_dialect(self, env):
+        env.write_config(
+            '[forge-host "forge.example.com"]\n'
+            '\tcommand = myforge\n'
+            '\tdialect = fj\n'
+            '[forge-host "forge.example.com/acme"]\n'
+            '\tcommand = myforgeacme\n'
+            '\tdialect = gh\n')
+        assert hive._pr_cli_for_remote(
+            'https://forge.example.com/acme/widget') == ('gh', 'myforgeacme')
+
+    def test_forge_host_owner_dialect_override_does_not_inherit_other_dialect_command(
+            self, env):
+        env.write_config(
+            '[forge-host "forge.example.com"]\n'
+            '\tcommand = myforge\n'
+            '[forge-host "forge.example.com/legacy"]\n'
+            '\tdialect = fj\n'
+            '[forge-host "fj.example.com"]\n'
+            '\tcommand = myfj\n'
+            '\tdialect = fj\n'
+            '[forge-host "fj.example.com/modern"]\n'
+            '\tdialect = gh\n')
+        assert hive._pr_cli_for_remote(
+            'https://forge.example.com/legacy/widget') == ('fj', 'fj')
+        assert hive._pr_cli_for_remote(
+            'https://forge.example.com/other/widget') == ('gh', 'myforge')
+        assert hive._pr_cli_for_remote(
+            'https://fj.example.com/modern/widget') == ('gh', 'gh')
+        assert hive._pr_cli_for_remote(
+            'https://fj.example.com/other/widget') == ('fj', 'myfj')
+
+    def test_forge_host_bare_dialect_uses_dialects_default_program(self, env):
+        env.write_config('[forge-host "ghe.example.com"]\n\tdialect = gh\n')
+        assert hive._pr_cli_for_remote(
+            'https://ghe.example.com/acme/widget') == ('gh', 'gh')
+
+    def test_forge_host_unsupported_dialect_fails_closed(self, env):
+        env.write_config(
+            '[forge-host "forge.example.com"]\n'
+            '\tcommand = myforge\n'
+            '\tdialect = gitlab\n')
+        with pytest.raises(hive._PrCliError, match="unsupported dialect 'gitlab'"):
+            hive._pr_cli_for_remote('https://forge.example.com/acme/widget')
+
+    def test_forge_host_owner_unsupported_dialect_fails_closed(self, env):
+        env.write_config(
+            '[forge-host "forge.example.com"]\n'
+            '\tcommand = myforge\n'
+            '[forge-host "forge.example.com/acme"]\n'
+            '\tdialect = bogus\n')
+        with pytest.raises(hive._PrCliError,
+                           match="unsupported dialect 'bogus' for forge.example.com/acme"):
+            hive._pr_cli_for_remote('https://forge.example.com/acme/widget')
 
     @pytest.mark.parametrize('remote', [
         '/srv/git/someorg/widget', 'ssh://git@[host/someorg/widget', ''])
@@ -558,6 +640,177 @@ class TestLookupsRunTheChosenProgram:
             'gh-org config: fatal: bad config line ')
         assert result['_cacheable'] is False
         assert env.calls() == []
+
+    def test_pr_check_forge_host_alias_runs_configured_gh_program(
+            self, env, monkeypatch):
+        env.write_config('[forge-host "forge.example.com"]\n'
+                         '\tcommand = myforge\n')
+        repo = env.repo('ssh://git@forge-alias/acme/widget.git')
+        monkeypatch.setenv('FAKE_STDOUT_MYFORGE', json.dumps([
+            _gh_pr(12, 'MERGED', env.tip(repo), title='feat: forge')]))
+        assert hive._get_pr_info(repo, 'feat/thing') == {
+            'number': 12, 'title': 'feat: forge', 'state': 'merged'}
+        assert env.calls() == [
+            ['ssh', '-G', '--', 'forge-alias'], ['myforge', *_GH_LIST]]
+
+    def test_pr_check_forge_host_fj_dialect_runs_configured_fj_program(
+            self, env, monkeypatch):
+        env.write_config(
+            '[forge-host "forge.example.com"]\n'
+            '\tcommand = myfj\n'
+            '\tdialect = fj\n')
+        repo = env.repo('https://forge.example.com/acme/widget.git', 'fix/x')
+        monkeypatch.setenv('FAKE_STDOUT_MYFJ', json.dumps([
+            {'number': 4, 'title': 'fix', 'state': 'open', 'merged': False}]))
+        assert hive._get_pr_info(repo, 'fix/x') == {
+            'number': 4, 'title': 'fix', 'state': 'open'}
+        assert env.calls() == [
+            ['myfj', 'pr', 'list', '--head', 'fix/x', '--state', 'all',
+             '--limit', '5', '--json']]
+
+    def test_pairs_lookup_forge_host_alias_runs_configured_program(self, env):
+        env.write_config('[forge-host "forge.example.com"]\n'
+                         '\tcommand = myforge\n')
+        repo = env.repo('ssh://git@forge-alias/acme/widget.git')
+        result = hive._lookup_turn_pr(
+            repo, ('ssh://git@forge-alias/acme/widget', 'feat/thing'),
+            ('a' * 40,), time.monotonic() + 30)
+        assert result == {'state': 'none'}
+        assert env.programs() == ['ssh', 'myforge', 'myforge']
+
+    def test_issues_runs_forge_host_github_and_forgejo_programs(
+            self, env, monkeypatch):
+        env.write_config(
+            '[gh-org "someorg"]\n\tcommand = ghsomeorg\n'
+            '[forge-host "forge.example.com"]\n\tcommand = myforge\n')
+        gh_repo = env.repo('git@github-someorg:someorg/widget.git')
+        custom_repo = env.repo('ssh://git@forge-alias/acme/widget.git')
+        fj_repo = env.repo('https://git.example.com/acme/widget.git')
+        monkeypatch.setenv('FAKE_STDOUT_GHSOMEORG',
+                           json.dumps([{'number': 1, 'title': 'GH'}]))
+        monkeypatch.setenv('FAKE_STDOUT_MYFORGE',
+                           json.dumps([{'number': 2, 'title': 'Custom'}]))
+        monkeypatch.setenv('FAKE_STDOUT_FJ',
+                           json.dumps([{'number': 3, 'title': 'FJ'}]))
+        assert hive._get_issues(gh_repo) == [{'number': 1, 'title': 'GH'}]
+        assert hive._get_issues(custom_repo) == [{'number': 2, 'title': 'Custom'}]
+        assert hive._get_issues(fj_repo) == [{'number': 3, 'title': 'FJ'}]
+        assert env.calls() == [
+            ['ssh', '-G', '--', 'github-someorg'],
+            ['ghsomeorg', 'issue', 'list', '--state', 'open', '--limit', '100',
+             '--json', 'number,title'],
+            ['ssh', '-G', '--', 'forge-alias'],
+            ['myforge', 'issue', 'list', '--state', 'open', '--limit', '100',
+             '--json', 'number,title'],
+            ['fj', 'issue', 'list', '--state', 'open', '--json'],
+        ]
+
+    def test_issues_custom_fj_dialect_and_config_error_fail_closed(
+            self, env, monkeypatch):
+        env.write_config(
+            '[forge-host "forge.example.com"]\n'
+            '\tcommand = myfj\n'
+            '\tdialect = fj\n'
+            '[forge-host "bad.example.com"]\n'
+            '\tdialect = nope\n')
+        fj_custom = env.repo('https://forge.example.com/acme/widget.git')
+        bad_repo = env.repo('https://bad.example.com/acme/widget.git')
+        monkeypatch.setenv('FAKE_STDOUT_MYFJ',
+                           json.dumps([{'number': 9, 'title': 'Custom FJ'}]))
+        assert hive._get_issues(fj_custom) == [{'number': 9, 'title': 'Custom FJ'}]
+        assert hive._get_issues(bad_repo) is None
+        assert env.calls() == [
+            ['myfj', 'issue', 'list', '--state', 'open', '--json']]
+
+
+class TestParseForgeHostConfig:
+    def test_parses_host_and_owner_entries(self):
+        raw = (
+            'forge-host.Forge.Example.Com.command\n  myforge \0'
+            'forge-host.forge.example.com.dialect\nGH\0'
+            'forge-host.forge.example.com/Acme.command\nmyforgeacme\0'
+            'forge-host.forge.example.com.other\nignored\0'
+            'forge-host./acme.command\nignored\0'
+            'forge-host.forge.example.com/.command\nignored\0'
+            'forge-host.forge.example.com/a/b.command\nignored\0'
+            'forge-host.forge.example.com.command\n   \0'
+        )
+        assert hive._parse_forge_host_config(raw) == {
+            'forge.example.com': {'command': 'myforge', 'dialect': 'gh'},
+            'forge.example.com/acme': {'command': 'myforgeacme'},
+        }
+
+    def test_newline_in_value_stays_one_value(self, env):
+        env.write_config(
+            '[forge-host "forge.example.com"]\n'
+            '\tcommand = "myforge\\nforge-host.evil.example.command bad"\n')
+        assert hive._read_forge_host_config() == (
+            {'forge.example.com': {
+                'command': 'myforge\nforge-host.evil.example.command bad'}},
+            None)
+
+    def test_real_git_blank_and_valueless_entries(self, env):
+        env.write_config(
+            '[forge-host "forge.example.com"]\n'
+            '\tcommand = myforge\n'
+            '\tcommand =\n'
+            '\tcommand\n'
+            '\tcommand = "   "\n')
+        assert hive._read_forge_host_config() == (
+            {'forge.example.com': {'command': 'myforge'}}, None)
+
+    def test_forge_host_config_is_read_once_per_invocation(
+            self, env, monkeypatch):
+        env.write_config('[forge-host "forge.example.com"]\n'
+                         '\tcommand = myforge\n')
+        real = hive._read_forge_host_config
+        reads = []
+        monkeypatch.setattr(hive, '_read_forge_host_config',
+                            lambda: reads.append(1) or real())
+        for host in ('forge.example.com', 'other.example.com',
+                     'forge.example.com'):
+            hive._forge_host_cli(host, 'acme')
+        assert len(reads) == 1
+
+    def test_forge_host_error_is_also_read_once(self, env, monkeypatch):
+        env.write_config('[forge-host "forge.example.com"\n')
+        real = hive._read_forge_host_config
+        reads = []
+        monkeypatch.setattr(hive, '_read_forge_host_config',
+                            lambda: reads.append(1) or real())
+        for _ in range(3):
+            with pytest.raises(hive._PrCliError):
+                hive._forge_host_cli('forge.example.com', 'acme')
+        assert len(reads) == 1
+
+    def test_entry_in_included_file_counts(self, env):
+        (env.tmp / 'forges.inc').write_text(
+            '[forge-host "forge.example.com"]\n\tcommand = myforge\n')
+        env.write_config('[include]\n\tpath = forges.inc\n')
+        assert hive._read_forge_host_config() == (
+            {'forge.example.com': {'command': 'myforge'}}, None)
+
+    def test_hive_and_ci_popup_forge_host_cli_parity(self, env, monkeypatch):
+        import importlib
+        popup = importlib.import_module('hive-ci-popup')
+        monkeypatch.setattr(popup, '_gh_org_config', None)
+        monkeypatch.setattr(popup, '_forge_host_config', None)
+        monkeypatch.setattr(popup, '_ssh_hostnames', {})
+        monkeypatch.setattr(popup, '_ssh_host_locks', {})
+        env.write_config(
+            '[gh-org "someorg"]\n\tcommand = ghsomeorg\n'
+            '[forge-host "forge.example.com"]\n\tcommand = myforge\n'
+            '[forge-host "forge.example.com/legacy"]\n\tdialect = fj\n'
+            '[forge-host "forge.example.com/acme"]\n\tcommand = myforgeacme\n')
+        for remote in (
+            'git@github-someorg:someorg/widget.git',
+            'https://github.com/other/widget.git',
+            'ssh://git@forge-alias/acme/widget.git',
+            'ssh://git@forge-alias/legacy/widget.git',
+            'ssh://git@forge-alias/other/widget.git',
+            'https://git.example.com/acme/widget.git',
+        ):
+            assert hive._pr_cli_for_remote(remote) == popup._forge_cli_for_remote(remote)
 
 
 # --- pr-check --clean trusts only this repository's PR at the local tip ----
