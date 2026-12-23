@@ -399,9 +399,11 @@ class TestTmuxStatusContext:
 
         with patch.object(hive, '_git_out', side_effect=fake_git_out), \
              patch.object(hive, '_tmux_git_sync') as git_sync:
-            hive._tmux_status_context('/repo', '120', 'workingal-1', '9')
+            hive._tmux_status_context('/repo', '120', 'workingal-1', '9',
+                                      client_activity=1700000000.0)
         assert capsys.readouterr().out == 'fix/aprl   | '
-        git_sync.assert_called_once_with('/repo')
+        git_sync.assert_called_once_with(
+            '/repo', client_activity=1700000000.0)
 
     def test_prints_nothing_when_tabs_consume_width(self, capsys):
         with patch.object(hive, '_git_out') as git_out:
@@ -1784,6 +1786,137 @@ class TestGitSync:
             hive._tmux_git_sync(str(repo))
         assert capsys.readouterr().out == ''
 
+    def _setup_sync_repo(self, tmp_path, behind=3, ahead=0):
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        tmux_dir = tmp_path / 'hive-tmux'
+
+        def fake_git_out(args, cwd=None):
+            if args[:2] == ['rev-parse', '--show-toplevel']:
+                return str(repo)
+            if args == ['rev-parse', '--abbrev-ref', '@{upstream}']:
+                return 'origin/main'
+            if args[:2] == ['rev-list', '--count']:
+                return f'{behind}\t{ahead}'
+            return None
+
+        return repo, tmux_dir, fake_git_out
+
+    @pytest.mark.parametrize('idle_seconds', [0, 60, 300])
+    def test_active_client_triggers_background_fetch(
+            self, tmp_path, capsys, idle_seconds):
+        repo, tmux_dir, fake_git_out = self._setup_sync_repo(
+            tmp_path, behind=3, ahead=1)
+        now = 1_700_000_000.0
+        activity = str(int(now - idle_seconds))
+        with patch.object(hive, '_TMUX_DIR', tmux_dir), \
+             patch.object(hive, '_git_out', side_effect=fake_git_out), \
+             patch.object(hive, '_appearance_mode', return_value='night'), \
+             patch.object(hive.time, 'time', return_value=now), \
+             patch.object(hive.subprocess, 'Popen') as popen:
+            hive._tmux_git_sync(str(repo), client_activity=activity)
+        out = capsys.readouterr().out
+        assert '↑1↓3' in out
+        popen.assert_called_once_with(
+            ['git', '-C', str(repo), 'fetch', '--quiet'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        marker = tmux_dir / f".fetch{str(repo.resolve()).replace('/', '_')}"
+        assert marker.is_file()
+        assert float(marker.read_text()) == now
+
+    def test_active_client_respects_fetch_interval(self, tmp_path, capsys):
+        repo, tmux_dir, fake_git_out = self._setup_sync_repo(
+            tmp_path, behind=2, ahead=0)
+        now = 1_700_000_000.0
+        tmux_dir.mkdir()
+        marker = tmux_dir / f".fetch{str(repo.resolve()).replace('/', '_')}"
+        marker.write_text(str(now - 60))
+        with patch.object(hive, '_TMUX_DIR', tmux_dir), \
+             patch.object(hive, '_git_out', side_effect=fake_git_out), \
+             patch.object(hive, '_appearance_mode', return_value='night'), \
+             patch.object(hive.time, 'time', return_value=now), \
+             patch.object(hive.subprocess, 'Popen') as popen:
+            hive._tmux_git_sync(str(repo), client_activity=now - 10)
+        assert '↓2' in capsys.readouterr().out
+        popen.assert_not_called()
+
+    @pytest.mark.parametrize('idle_seconds', [301, 3600])
+    def test_idle_client_skips_fetch_but_prints_cached_counts(
+            self, tmp_path, capsys, idle_seconds):
+        repo, tmux_dir, fake_git_out = self._setup_sync_repo(
+            tmp_path, behind=3, ahead=0)
+        now = 1_700_000_000.0
+        with patch.object(hive, '_TMUX_DIR', tmux_dir), \
+             patch.object(hive, '_git_out', side_effect=fake_git_out), \
+             patch.object(hive, '_appearance_mode', return_value='night'), \
+             patch.object(hive.time, 'time', return_value=now), \
+             patch.object(hive.subprocess, 'Popen') as popen:
+            hive._tmux_git_sync(str(repo), client_activity=now - idle_seconds)
+        assert '↓3' in capsys.readouterr().out
+        popen.assert_not_called()
+        assert not tmux_dir.exists()
+
+    def test_resumes_fetch_when_client_becomes_active_again(
+            self, tmp_path, capsys):
+        repo, tmux_dir, fake_git_out = self._setup_sync_repo(
+            tmp_path, behind=1, ahead=0)
+        now = 1_700_000_000.0
+        with patch.object(hive, '_TMUX_DIR', tmux_dir), \
+             patch.object(hive, '_git_out', side_effect=fake_git_out), \
+             patch.object(hive, '_appearance_mode', return_value='night'), \
+             patch.object(hive.time, 'time', return_value=now), \
+             patch.object(hive.subprocess, 'Popen') as popen:
+            # Overnight: client has been idle for 2 hours -> skipped.
+            hive._tmux_git_sync(str(repo), client_activity=now - 7200)
+            assert '↓1' in capsys.readouterr().out
+            popen.assert_not_called()
+
+            # Morning: client receives input -> immediately fetches.
+            hive._tmux_git_sync(str(repo), client_activity=now - 5)
+            assert '↓1' in capsys.readouterr().out
+            popen.assert_called_once()
+
+    @pytest.mark.parametrize('bad_activity', [
+        None, '', '   ', 'not-a-number', '0', '-5', 'nan', 'inf', '-inf',
+        True, False,
+    ])
+    def test_missing_or_unparseable_client_activity_skips_fetch(
+            self, tmp_path, capsys, bad_activity):
+        repo, tmux_dir, fake_git_out = self._setup_sync_repo(
+            tmp_path, behind=0, ahead=2)
+        now = 1_700_000_000.0
+        with patch.object(hive, '_TMUX_DIR', tmux_dir), \
+             patch.object(hive, '_git_out', side_effect=fake_git_out), \
+             patch.object(hive, '_appearance_mode', return_value='night'), \
+             patch.object(hive.time, 'time', return_value=now), \
+             patch.object(hive.subprocess, 'Popen') as popen:
+            hive._tmux_git_sync(str(repo), client_activity=bad_activity)
+        assert '↑2' in capsys.readouterr().out
+        popen.assert_not_called()
+        assert not tmux_dir.exists()
+
+    def test_tmux_client_activity_returns_most_recent_client(self):
+        with patch.object(
+                hive, '_tmux_rows',
+                return_value=[['1700000100'], ['1700000500'], ['bad']]) as rows:
+            assert hive._tmux_client_activity('$3') == 1700000500.0
+        rows.assert_called_once_with(
+            ['list-clients', '-t', '$3'], ['#{client_activity}'])
+
+    @pytest.mark.parametrize('raw_rows', [None, [], [['']], [['nope']]])
+    def test_tmux_client_activity_returns_none_when_unavailable(
+            self, raw_rows):
+        with patch.object(hive, '_tmux_rows', return_value=raw_rows):
+            assert hive._tmux_client_activity('$3') is None
+
+    def test_tmux_client_activity_without_session_lists_all_clients(self):
+        with patch.object(
+                hive, '_tmux_rows', return_value=[['1700000200']]) as rows:
+            assert hive._tmux_client_activity() == 1700000200.0
+        rows.assert_called_once_with(['list-clients'], ['#{client_activity}'])
+
 
 # --- cmd_tmux dispatch -------------------------------------------------------
 
@@ -1880,9 +2013,24 @@ class TestCmdTmuxDispatch:
         # A config written before #73 passes every value.
         args = self._args(tmux_action='status-context',
                           values=['/x', '80', 'infra-0', '8'])
-        with patch.object(hive, '_tmux_status_context') as fn:
+        with patch.object(hive, '_tmux_status_context') as fn, \
+             patch.object(hive, '_tmux_client_activity',
+                          return_value=1700000000.0) as activity:
             hive.cmd_tmux(args)
-        fn.assert_called_once_with('/x', '80', 'infra-0', '8')
+        activity.assert_called_once_with('=infra-0')
+        fn.assert_called_once_with(
+            '/x', '80', 'infra-0', '8', client_activity=1700000000.0)
+
+    def test_status_context_legacy_dollar_session_name_skips_client_lookup(
+            self):
+        args = self._args(tmux_action='status-context',
+                          values=['/x', '80', '$work', '8'])
+        with patch.object(hive, '_tmux_status_context') as fn, \
+             patch.object(hive, '_tmux_client_activity') as activity:
+            hive.cmd_tmux(args)
+        activity.assert_not_called()
+        fn.assert_called_once_with(
+            '/x', '80', '$work', '8', client_activity=None)
 
     @pytest.mark.parametrize(('values', 'pane', 'width'), [
         (['$3', '%5', '80'], '%5', '80'),
@@ -1905,18 +2053,25 @@ class TestCmdTmuxDispatch:
             return shown[fmt]
 
         with patch.object(hive, '_tmux_status_context') as fn, \
-             patch.object(hive, '_tmux_value', side_effect=value):
+             patch.object(hive, '_tmux_value', side_effect=value), \
+             patch.object(hive, '_tmux_client_activity',
+                          return_value=1700000123.0) as activity:
             hive.cmd_tmux(args)
         assert set(read) == {(pane, '#{pane_current_path}'),
                              ('$3', '#{session_windows}\t#{session_name}')}
-        fn.assert_called_once_with('/x\ny\tz/{a,b}', width, '$work "x"',
-                                   '8')
+        activity.assert_called_once_with('$3')
+        fn.assert_called_once_with(
+            '/x\ny\tz/{a,b}', width, '$work "x"', '8',
+            client_activity=1700000123.0)
 
     def test_git_sync_action_routes(self):
         args = self._args(tmux_action='git-sync', pane_path='/x')
-        with patch.object(hive, '_tmux_git_sync') as fn:
+        with patch.object(hive, '_tmux_git_sync') as fn, \
+             patch.object(hive, '_tmux_client_activity',
+                          return_value=1700000456.0) as activity:
             hive.cmd_tmux(args)
-        fn.assert_called_once_with('/x')
+        activity.assert_called_once_with()
+        fn.assert_called_once_with('/x', client_activity=1700000456.0)
 
     def test_popup_action_routes(self):
         args = self._args(tmux_action='popup', cwd='/x',
@@ -3388,7 +3543,8 @@ class TestIdsOnlyTmuxProbe:
         label.assert_called_once_with(str(where), window)
         with patch.object(hive, '_tmux_status_context') as context:
             hive._tmux_session_status_context(sid, pane, '80')
-        context.assert_called_once_with(str(where), '80', name, '2')
+        context.assert_called_once_with(
+            str(where), '80', name, '2', client_activity=None)
         assert not ran.exists()
 
 

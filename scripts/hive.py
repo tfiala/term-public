@@ -93,6 +93,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -4324,6 +4325,38 @@ def _tmux_literal(text: str) -> str:
     return text.replace('#', '##')
 
 
+def _parse_client_activity(value: object) -> float | None:
+    """Parse a tmux `client_activity` Unix epoch timestamp, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        ts = float(str(value).strip())
+    except ValueError:
+        return None
+    if not math.isfinite(ts) or ts <= 0:
+        return None
+    return ts
+
+
+def _tmux_client_activity(session: str | None = None) -> float | None:
+    """Most recent `client_activity` epoch seconds for clients on `session`.
+
+    Queries `tmux list-clients` directly rather than interpolating
+    `#{client_activity}` into status-right's `#()`: a per-second timestamp
+    in `#()` changes the command text on every keystroke and busts tmux's
+    status-interval job cache, and querying here also takes effect on
+    already-attached sessions without reloading `status-right`. Returns
+    None when no client is attached or tmux does not report a valid time.
+    """
+    cmd = ['list-clients', '-t', session] if session else ['list-clients']
+    rows = _tmux_rows(cmd, ['#{client_activity}'])
+    if not rows:
+        return None
+    timestamps = [ts for (val,) in rows
+                  if (ts := _parse_client_activity(val)) is not None]
+    return max(timestamps) if timestamps else None
+
+
 def _windows_in_session(session: str) -> list[str]:
     """Return the pane paths of every window in session `session` (its id).
 
@@ -4646,11 +4679,16 @@ def _tmux_session_status_context(session: str, pane: str | None,
     if rest is None or pane_path is None:
         return
     window_count, _, name = rest.partition('\t')
-    _tmux_status_context(pane_path, client_width, name, window_count)
+    client_activity = _tmux_client_activity(session)
+    _tmux_status_context(pane_path, client_width, name, window_count,
+                         client_activity=client_activity)
 
 
-def _tmux_status_context(pane_path: str, client_width: str,
-                         session_name: str, window_count: str) -> None:
+def _tmux_status_context(
+    pane_path: str, client_width: str,
+    session_name: str, window_count: str,
+    client_activity: float | int | str | None = None,
+) -> None:
     """Print compact branch/sync context and its separator for status-right."""
     field_width = _branch_field_width(
         client_width, session_name, window_count)
@@ -4662,7 +4700,7 @@ def _tmux_status_context(pane_path: str, client_width: str,
         branch = _git_out(['rev-parse', '--abbrev-ref', 'HEAD'], cwd=toplevel)
     label = _compact_branch(branch or 'no-git', field_width)
     sys.stdout.write(label.ljust(field_width))
-    _tmux_git_sync(pane_path)
+    _tmux_git_sync(pane_path, client_activity=client_activity)
     sys.stdout.write(' | ')
 
 
@@ -6407,7 +6445,12 @@ def cmd_tmux(args: argparse.Namespace) -> None:
         if len(values) == 4:
             # A config written before #73: PANE_PATH CLIENT_WIDTH
             # SESSION_NAME WINDOW_COUNT.
-            _tmux_status_context(*values)
+            session_name = values[2]
+            target = (None if not session_name or session_name.startswith('$')
+                      else f'={session_name}')
+            client_activity = (_tmux_client_activity(target)
+                               if target is not None else None)
+            _tmux_status_context(*values, client_activity=client_activity)
         elif len(values) in (2, 3) and values[1].startswith('%'):
             # SESSION_ID PANE_ID [CLIENT_WIDTH]
             _tmux_session_status_context(*values)
@@ -6416,7 +6459,8 @@ def cmd_tmux(args: argparse.Namespace) -> None:
             _tmux_session_status_context(values[0], None, *values[1:])
         return
     if action == 'git-sync':
-        _tmux_git_sync(args.pane_path)
+        _tmux_git_sync(args.pane_path,
+                       client_activity=_tmux_client_activity())
         return
     if action == 'popup':
         _tmux_popup(
@@ -6879,13 +6923,22 @@ def _tmux_kill(hive: Path, assume_yes: bool) -> bool:
     return ok
 
 
-def _tmux_git_sync(pane_path: str) -> None:
+_GIT_SYNC_FETCH_TTL = 120   # seconds between background fetches per repo
+_GIT_SYNC_IDLE_TTL = 300    # seconds of client inactivity before skipping fetch
+
+
+def _tmux_git_sync(
+    pane_path: str,
+    client_activity: float | int | str | None = None,
+) -> None:
     """Print an ahead/behind indicator for the tmux status bar.
 
     Output is a tmux-formatted string with a leading space (e.g. ' ↑2↓3'),
     or nothing when in sync / no upstream. Side effect: triggers a
-    background `git fetch` at most once every 2 minutes per repo so the
-    counts stay reasonably fresh. Invoked from status-right; fails silently.
+    background `git fetch` at most once every 2 minutes per repo while a
+    tmux client has been interactively active within the last 5 minutes,
+    so idle/overnight sessions keep showing cached local counts without
+    polling remotes. Invoked from status-right; fails silently.
     """
     if not pane_path:
         return
@@ -6916,18 +6969,24 @@ def _tmux_git_sync(pane_path: str) -> None:
     elif ahead:
         sys.stdout.write(f' #[fg={ahead_c}]↑{ahead}#[default]')
 
+    # Skip background fetch unless a tmux client was interactively active
+    # within _GIT_SYNC_IDLE_TTL seconds (fail closed if missing/unparseable).
+    activity = _parse_client_activity(client_activity)
+    now = time.time()
+    if activity is None or now - activity > _GIT_SYNC_IDLE_TTL:
+        return
+
     # Background fetch if the per-repo marker is older than 2 minutes.
     _TMUX_DIR.mkdir(parents=True, exist_ok=True)
     key = str(Path(toplevel).resolve()).replace('/', '_')
     marker = _TMUX_DIR / f'.fetch{key}'
-    now = time.time()
     last = 0.0
     if marker.is_file():
         try:
             last = float(marker.read_text().strip() or 0)
         except (ValueError, OSError):
             last = 0.0
-    if now - last > 120:
+    if now - last > _GIT_SYNC_FETCH_TTL:
         try:
             marker.write_text(str(now))
             subprocess.Popen(
